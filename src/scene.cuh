@@ -1,0 +1,215 @@
+// Solid things in the picture: the boat, the lighthouse and its rock. Rays find
+// them through a bounding box tree that mesh.cpp builds from the .glb files.
+constexpr int SceneMeshes=5,Aboard=1|8|16;   // boat and both oars
+constexpr int MeshImages=4;
+struct SceneMesh {
+    const MeshTri* tri;const MeshCorner* corner;const MeshNode* node;const MeshMaterial* mat;
+    const uchar4 *paint[MeshImages],*relief[MeshImages];
+    int size[MeshImages];
+    float3 o,ax,ay,az;                               // local to world
+    float3 o0,ax0,ay0,az0;                           // the same in the last picture
+    bool on;
+};
+struct Scene {
+    SceneMesh m[SceneMeshes];                        // 0 is the boat
+    Hull hull;                                       // unwrapped, next to the camera
+    float3 centre;float reach;                       // sphere around the boat
+};
+struct Hit {float t,u,v;unsigned id;};               // id: mesh number + 1 in the top bits, 0 is water or sky
+DEV int hitMesh(const Hit& h){return int(h.id>>28)-1;}
+DEV bool enter(const MeshNode& n,float3 o,float3 inv,float t0,float t1,float& at){
+    float ax=(n.lo[0]-o.x)*inv.x,bx=(n.hi[0]-o.x)*inv.x,ay=(n.lo[1]-o.y)*inv.y,by=(n.hi[1]-o.y)*inv.y,az=(n.lo[2]-o.z)*inv.z,bz=(n.hi[2]-o.z)*inv.z;
+    at=fmaxf(fmaxf(fminf(ax,bx),fminf(ay,by)),fmaxf(fminf(az,bz),t0));
+    return at<=fminf(fminf(fmaxf(ax,bx),fmaxf(ay,by)),fminf(fmaxf(az,bz),t1));
+}
+DEV float safe(float a){return 1.f/(fabsf(a)<1e-7f?(a<0.f?-1e-7f:1e-7f):a);}
+template<bool any> DEV bool traceMesh(const SceneMesh& m,unsigned id,float3 o,float3 d,float t0,Hit& best){
+    if(!m.on)return false;
+    float3 r=o-m.o;
+    o=make_float3(dot3(r,m.ax),dot3(r,m.ay),dot3(r,m.az));
+    d=make_float3(dot3(d,m.ax),dot3(d,m.ay),dot3(d,m.az));
+    const float3 inv=make_float3(safe(d.x),safe(d.y),safe(d.z));
+    float at;
+    if(!enter(m.node[0],o,inv,t0,best.t,at))return false;
+    int stack[44],top=0,n=0;
+    bool found=false;
+    for(;;){
+        const MeshNode& q=m.node[n];
+        if(q.count){
+            for(int i=q.left;i<q.left+q.count;i++){
+                const MeshTri& w=m.tri[i];
+                float3 p=make_float3(d.y*w.e2.z-d.z*w.e2.y,d.z*w.e2.x-d.x*w.e2.z,d.x*w.e2.y-d.y*w.e2.x);
+                float det=dot3(w.e1,p);
+                if(fabsf(det)<1e-12f)continue;
+                float k=1.f/det;
+                float3 s=o-w.a;
+                float u=dot3(s,p)*k;
+                if(u<0.f||u>1.f)continue;
+                float3 c=make_float3(s.y*w.e1.z-s.z*w.e1.y,s.z*w.e1.x-s.x*w.e1.z,s.x*w.e1.y-s.y*w.e1.x);
+                float v=dot3(d,c)*k;
+                if(v<0.f||u+v>1.f)continue;
+                float t=dot3(w.e2,c)*k;
+                if(t<=t0||t>=best.t)continue;
+                best.t=t;best.u=u;best.v=v;best.id=id|unsigned(i);found=true;
+                if(any)return true;
+            }
+        }else{
+            float a,b;
+            bool x=enter(m.node[q.left],o,inv,t0,best.t,a),y=enter(m.node[q.left+1],o,inv,t0,best.t,b);
+            if(x&&y){
+                int near=a<=b?0:1;
+                if(top<44)stack[top++]=q.left+1-near;
+                n=q.left+near;continue;
+            }
+            if(x||y){n=q.left+(x?0:1);continue;}
+        }
+        if(!top)return found;
+        n=stack[--top];
+    }
+}
+// Bits of mask choose meshes. best.t is the farthest distance of interest.
+template<bool any> DEV bool traceScene(const Scene& c,float3 o,float3 d,float t0,Hit& best,int mask=31){
+    bool found=false;
+    for(int k=0;k<SceneMeshes;k++){
+        if(!(mask>>k&1))continue;
+        found|=traceMesh<any>(c.m[k],unsigned(k+1)<<28,o,d,t0,best);
+        if(any&&found)return true;
+    }
+    return found;
+}
+DEV bool aboard(int solid){return solid==1||solid>3;}
+DEV Hit noHit(float far){Hit h;h.t=far;h.u=h.v=0.f;h.id=0u;return h;}
+// Water along a ray. The water volume runs on through the hull so that distant
+// copies of the tile show no hole. Here, beside the real boat, that part is skipped.
+DEV float seaHit(const Field& f,const Scene& c,float3 o,float3 d,float t0,float far,int steps){
+    const Hull& h=c.hull;
+    if(!h.on)return traceWater(f,o,d,t0,far,steps);
+    float3 r=o-h.c;
+    float b=dot3(r,d),e=dot3(r,r)-h.radius*h.radius,q=b*b-e;
+    if(q<=0.f||(e>0.f&&b>0.f))return traceWater(f,o,d,t0,far,steps);
+    // Planks are thin. Light leaving their inner face must not find the water
+    // that lies just behind them.
+    const bool within=e<0.f&&hullmath::at(h,r+d*t0)<=.02f;
+    for(int k=0;k<4;k++){
+        float t=traceWater(f,o,d,t0,far,steps);
+        if(t<0.f)return t;
+        float s=hullmath::at(h,r+d*t);
+        if(s>-.10f&&!(within&&s<=.02f&&hullmath::at(h,r+d*(t+.15f))<s))return t;
+        for(int j=0;j<40&&s<=.02f;j++){t+=fmaxf(.10f,-s*.9f);s=hullmath::at(h,r+d*t);}
+        t0=t+.02f;
+        if(t0>far)return -1.f;
+    }
+    return -1.f;
+}
+DEV float3 openNormal(unsigned u){
+    float x=float(short(u&65535u))/32767.f,y=float(short(u>>16))/32767.f,z=1.f-fabsf(x)-fabsf(y);
+    if(z<0.f){float q=(1.f-fabsf(y))*(x<0?-1.f:1.f);y=(1.f-fabsf(x))*(y<0?-1.f:1.f);x=q;}
+    return unit(make_float3(x,z,y));
+}
+DEV float4 readImage(const uchar4* a,int size,int level,float u,float v){
+    int n=size>>level;
+    u=(u-floorf(u))*n-.5f;v=(v-floorf(v))*n-.5f;
+    for(int k=0,w=size;k<level;k++,w>>=1)a+=size_t(w)*w;
+    int i=int(floorf(u)),j=int(floorf(v));
+    u-=i;v-=j;
+    int i0=i&(n-1),i1=(i+1)&(n-1),j0=(j&(n-1))*n,j1=((j+1)&(n-1))*n;
+    uchar4 A=a[i0+j0],B=a[i1+j0],C=a[i0+j1],D=a[i1+j1];
+    auto mixed=[&](float p,float q,float r,float s){return mixf(mixf(p,q,u),mixf(r,s,u),v)*(1.f/255.f);};
+    return make_float4(mixed(A.x,B.x,C.x,D.x),mixed(A.y,B.y,C.y,D.y),mixed(A.z,B.z,C.z,D.z),mixed(A.w,B.w,C.w,D.w));
+}
+DEV float3 linearise(float4 c){
+    auto g=[](float x){return x*(x*(x*.305306011f+.682171111f)+.012522878f);};
+    return make_float3(g(c.x),g(c.y),g(c.z));
+}
+// What a solid looks like where a ray met it. width is the size of a pixel there.
+DEV Skin skinSolid(const Field& f,const Shot& s,const Scene& c,const Hit& h,float3 p,float3 d,float width,bool primary){
+    const int which=hitMesh(h),i=int(h.id&0xfffffffu);
+    const SceneMesh& m=c.m[which];
+    const MeshTri& t=m.tri[i];const MeshCorner& e=m.corner[i];const MeshMaterial& a=m.mat[t.mat];
+    Skin k;
+    k.p=p;k.width=width;k.foam=0.f;k.tone=1.f;k.lens=1.f;k.varX=k.varZ=1e-4f;k.solid=which+1;
+    k.open=(e.open[0]*(1.f-h.u-h.v)+e.open[1]*h.u+e.open[2]*h.v)*(1.f/255.f);
+    k.paint=make_float3(a.color[0],a.color[1],a.color[2]);k.rough=a.rough;k.metal=a.metal;k.glow=a.glow;
+    const float w=1.f-h.u-h.v;
+    float3 n=unit(openNormal(e.n[0])*w+openNormal(e.n[1])*h.u+openNormal(e.n[2])*h.v),face=n;
+    if(a.image>=0){
+        const int g=a.image,size=m.size[g];
+        float u=e.uv[0]*w+e.uv[2]*h.u+e.uv[4]*h.v,v=e.uv[1]*w+e.uv[3]*h.u+e.uv[5]*h.v;
+        float u1=e.uv[2]-e.uv[0],v1=e.uv[3]-e.uv[1],u2=e.uv[4]-e.uv[0],v2=e.uv[5]-e.uv[1],det=u1*v2-u2*v1;
+        float3 x=make_float3(t.e1.y*t.e2.z-t.e1.z*t.e2.y,t.e1.z*t.e2.x-t.e1.x*t.e2.z,t.e1.x*t.e2.y-t.e1.y*t.e2.x);
+        float dense=size*sqrtf(fabsf(det)/fmaxf(1e-9f,sqrtf(dot3(x,x)))),lod=log2f(fmaxf(1.f,width*dense));
+        int last=0;for(int q=size;q>1;q>>=1)last++;
+        lod=fminf(lod,last-.001f);int L=int(lod);float mixL=lod-L;
+        float4 P=readImage(m.paint[g],size,L,u,v),R=readImage(m.relief[g],size,L,u,v);
+        if(primary&&mixL>.02f){P=lerp4(P,readImage(m.paint[g],size,L+1,u,v),mixL);R=lerp4(R,readImage(m.relief[g],size,L+1,u,v),mixL);}
+        k.paint=k.paint*linearise(P);
+        // The film look washes colours out. Give the boat its painted green back.
+        if(aboard(which+1)){float g0=dot3(k.paint,make_float3(.21f,.72f,.07f));k.paint=make_float3(fmaxf(0.f,g0+(k.paint.x-g0)*1.55f),fmaxf(0.f,g0+(k.paint.y-g0)*1.55f),fmaxf(0.f,g0+(k.paint.z-g0)*1.55f))*.88f;}
+k.rough=a.rough*P.w;k.metal=a.metal*R.z;
+        if(fabsf(det)>1e-12f){
+            float q=1.f/det;
+            float3 tu=unit(make_float3((t.e1.x*v2-t.e2.x*v1)*q,(t.e1.y*v2-t.e2.y*v1)*q,(t.e1.z*v2-t.e2.z*v1)*q));
+            float3 tv=unit(make_float3((t.e2.x*u1-t.e1.x*u2)*q,(t.e2.y*u1-t.e1.y*u2)*q,(t.e2.z*u1-t.e1.z*u2)*q));
+            // glTF counts V downwards while the green channel points up.
+            float nx=R.x*2.f-1.f,ny=1.f-R.y*2.f;
+            n=unit(n*sqrtf(fmaxf(.05f,1.f-nx*nx-ny*ny))+tu*nx+tv*ny);
+        }
+    }
+    auto out=[&](float3 q){return unit(m.ax*q.x+m.ay*q.y+m.az*q.z);};
+    n=out(n);face=out(face);
+    if(dot3(face,d)>0.f){face=face*-1.f;n=n*-1.f;}
+    if(dot3(n,d)>-.02f)n=unit(n-d*(dot3(n,d)+.06f));
+    k.broad=face;k.n=n;
+    // Spray and passing waves keep everything near the waterline dark and shiny.
+    if(k.glow==0.f){
+        const bool ours=aboard(which+1);
+        float level=ours?seaLevel(f,p.x,p.z,1.f):SeaDepth;
+        float wet=ramp(ours?1.5f:4.2f+3.f*s.storm,ours?-.2f:1.2f,p.y-level+noise(p.x*.5f+p.z*.35f,p.y*.4f+p.z*.3f)*(ours?.8f:2.f));
+        k.paint=k.paint*(1.f-.42f*wet);k.rough=mixf(k.rough,k.rough*.35f+.05f,wet);
+    }
+    k.rough=fminf(1.f,fmaxf(.05f,k.rough));
+    return k;
+}
+DEV float3 glowOf(const Shot& s,const Skin& k,float3 d){return s.m.lamp*1.6f+k.paint*softSky(s,make_float3(d.x,fabsf(d.y)+.2f,d.z))*.45f;}
+DEV float schlick(float c,float rough){float q=1.f-__saturatef(c),q2=q*q;return .04f+.96f*q2*q2*q*(1.f-rough)*(1.f-rough);}
+// Plain daylight on a solid, without tracing.
+DEV float3 shadeSolid(const Shot& s,const Skin& k,float3 d){
+    const float up=.10f+.90f*k.open;
+    if(k.glow>0.f)return glowOf(s,k,d);
+    float3 light=ambient(s)*((.40f+.60f*(.5f+.5f*k.n.y))*up);
+    if(s.m.lamp.x>0.f){float3 l=unit(s.lampAt-k.p);light=light+s.m.lamp*(.034f*__saturatef(dot3(k.n,l))*lampFlash(s,l)*up*(aboard(k.solid)?1.f:.0f));}
+    float c=-dot3(k.n,d);float3 r=d+k.n*(2.f*c);r.y=fabsf(r.y);
+    float F=schlick(c,k.rough);
+    float3 mirror=softSky(s,r)*(up*mixf(1.f,.55f,k.rough));
+    return k.paint*light*(1.f-k.metal)*(1.f-F)+mirror*(k.paint*k.metal+make_float3(F,F,F)*(1.f-k.metal));
+}
+// How open each corner of a model is to its surroundings. Done once, on loading.
+__global__ void openCorners(Scene c,int which,int mask,MeshCorner* out,int count,int rays){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count*3)return;
+    const MeshTri& t=c.m[which].tri[i/3];
+    const int k=i%3;
+    float3 p=k==0?t.a:k==1?t.a+t.e1:t.a+t.e2,n=openNormal(out[i/3].n[k]);
+    float3 g=unit(make_float3(t.e1.y*t.e2.z-t.e1.z*t.e2.y,t.e1.z*t.e2.x-t.e1.x*t.e2.z,t.e1.x*t.e2.y-t.e1.y*t.e2.x));
+    if(dot3(g,n)<0.f)g=g*-1.f;
+    p=p+(t.a+(t.e1+t.e2)*.33333f-p)*.04f+g*.03f;         // step off the edge
+    float3 b=fabsf(n.y)<.9f?make_float3(0.f,1.f,0.f):make_float3(1.f,0.f,0.f);
+    float3 u=unit(make_float3(b.y*n.z-b.z*n.y,b.z*n.x-b.x*n.z,b.x*n.y-b.y*n.x)),v=make_float3(n.y*u.z-n.z*u.y,n.z*u.x-n.x*u.z,n.x*u.y-n.y*u.x);
+    const float reach=which==0?12.f:which<3?34.f:3.f;
+    float sum=0.f;
+    for(int q=0;q<rays;q++){
+        float a=q*2.3999632f,r=(q+.5f)/rays,m=sqrtf(r);
+        float3 d=unit(u*(m*cosf(a))+v*(m*sinf(a))+n*sqrtf(1.f-r));
+        Hit h=noHit(reach);
+        traceScene<false>(c,p,d,.01f,h,mask);
+        sum+=h.id?.5f*h.t/reach:1.f;
+    }
+    out[i/3].open[k]=(unsigned char)__float2int_rn(255.f*sum/rays);
+}
+// Where this spot of a solid was one picture ago.
+DEV float3 wasAt(const Scene& c,int which,float3 p){
+    if(which!=0&&which<3)return p;                   // sky, water and land stand still here
+    const SceneMesh& m=c.m[which];
+    float3 r=p-m.o;
+    return m.o0+m.ax0*dot3(r,m.ax)+m.ay0*dot3(r,m.ay)+m.az0*dot3(r,m.az);
+}

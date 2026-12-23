@@ -1,0 +1,103 @@
+# Ocean
+
+Row a wooden boat through an endless storm. Every wave near you is simulated water, not an animated surface. The hull floats on the water pressure, the oar blades push the water, and that push is what moves the boat and leaves the wake.
+
+![A rowboat climbs a breaking wave, trailing a white wake, with a lighthouse on a rock in the distance.](docs/rowing.jpg)
+
+*Path traced in real time on an RTX 4090.*
+
+| | |
+| --- | --- |
+| ![The boat from above, with foam along the hull and a white swirl where each oar left the water.](docs/wake.jpg) | ![The same sea at night, lit by the lighthouse lamp.](docs/night.jpg) |
+
+Ocean grew out of [Dam Break](https://github.com/nmarks77/dam-break) and is a step towards a game about a lighthouse keeper in a storm.
+
+## Build and run
+
+This is a Windows x64 source project.
+
+- Use an NVIDIA RTX GPU. The build targets compute capability 8.9 (RTX 40 series) with `sm_89` machine code and `compute_89` PTX. Older GPUs need a different target in [environment.cmd](src/environment.cmd) and are untested. The default settings use about 3.2 GB of GPU memory. Only an RTX 4090 has been tested.
+- Install Visual Studio 2022 Build Tools with **Desktop development with C++**, the Windows SDK and the CUDA Toolkit. Tested with CUDA 12.6. Set `CUDA_PATH` if the toolkit is outside the default location.
+- Get the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) separately, with its Git LFS files, and review its license. Keep it outside this repository. The build needs it, even if you play with DLSS off.
+
+From the repository root in **Command Prompt**:
+
+```bat
+set "DLSS_SDK=C:\SDKs\DLSS"
+src\build.cmd
+src\build\Ocean.exe
+```
+
+The build puts the models and the DLSS runtime files beside `Ocean.exe`.
+
+## Controls
+
+| Key | Action |
+| --- | --- |
+| **W A S D** | Row: ahead, turn, back. **W** with **A** or **D** rows on one side only. In the free camera, move over the water |
+| **1** to **5** | Calm, Swell, Rough, Storm, Monster storm |
+| **L** | Gray day, Dusk, Night |
+| **C** | Camera: follow the boat, aboard, free |
+| Drag, scroll | Look around, change distance or height |
+| **T**, **R** | Drop the boat again, start a new sea |
+| **Space**, **Right arrow** | Pause, advance one step |
+| **F** | Fine water around the boat: 8.3, 6.3 or 5 cm cells, or off |
+| **Q** | Water quality everywhere: High, Ultra, Medium |
+| **P** | Path tracing on or off |
+| **N**, **B** | Samples per pixel (1 to 32), bounces (2 to 12) |
+| **U**, **Y** | DLSS mode, Ray Reconstruction |
+| **[** / **]** | Murkier or clearer water |
+| **F11**, **F12**, **H** | Fullscreen, screenshot to Pictures, hide the text |
+
+Hold **Shift** with **N**, **B** or **U** to step backwards.
+
+## Speed
+
+Measured on an RTX 4090 at 2560 x 1440 while rowing in the Rough setting.
+
+| Lighting | Fine water | fps |
+| --- | --- | ---: |
+| Path tracing, DLSS Quality, Ray Reconstruction | Off | 38 |
+| Same | 8.3 cm | 32 |
+| Same | 6.3 cm (default) | 28 |
+| Same | 5 cm | 23 |
+| Path tracing off, DLSS off | 6.3 cm | 58 |
+
+The view from the seat and the storm settings run a little slower with path tracing, at about 24 to 26 fps.
+
+## How it works
+
+- **The sea** is the Dam Break FLIP solver rebuilt so that X and Z wrap. The simulated patch is about 40 x 40 m with 8.3 million particles. Farther out you see copies of the same patch fading into the weather. Wind waves push the water gently to keep a storm going.
+- **The boat** is a solid inside the simulation. Pressure on the wood is all that lifts, tilts and slows it, and the same pressure pushes the water aside.
+- **The fine water** is a second, finer solver in an 8 m square that travels with the boat. Its rim is refilled from the sea on every step and its motion is handed back, so waves roll in and the wake rolls out.
+- **The foam** near the boat is bubbles inside the water that light passes through.
+- **The renderer** marches rays through the 3-D water. The optional path tracer reuses samples between pixels and frames. See Lin et al., [Generalized Resampled Importance Sampling](https://research.nvidia.com/labs/rtr/publication/lin2022generalized/).
+
+### Known limits
+
+- The hull counts as closed up to the rail, so the boat cannot fill with water or sink.
+- The wake fades when it leaves the 8 m square.
+- The torn pattern in thin foam and the finest wind ripples are drawn on top of the simulation.
+- The lighthouse stays on the horizon. You cannot reach it, and waves pass through its shore.
+- From the seat, a thin line of water can show along the inside of the planks.
+
+This is a visual simulation, not a tool for engineering or navigation.
+
+## Models
+
+The boat, lighthouse and island are in [models](models) as `.glb` files with their Blender sources. To change one, export it from Blender under the same name and build again. The boat needs a closed mesh with `Physics` in its name, and the lighthouse needs an empty called `Lamp_Centre`. Textures must be square, 4096 or smaller, in powers of two.
+
+## Source guide
+
+- [sea.cu](src/sea.cu), [relax.cuh](src/relax.cuh): the water solver and its pressure solve.
+- [zone.cuh](src/zone.cuh): the fine water that travels with the boat.
+- [coupling.cuh](src/coupling.cuh), [hull.h](src/hull.h), [boat.h](src/boat.h): the hull, the oars and how they trade forces with the water.
+- [view.cu](src/view.cu), [surface.cuh](src/surface.cuh), [shade.cuh](src/shade.cuh): the water surface and the fast renderer.
+- [path.cuh](src/path.cuh), [scene.cuh](src/scene.cuh): the path tracer and the models.
+- [dlss.cpp](src/dlss.cpp), [ngx.cpp](src/ngx.cpp): the DLSS adapter.
+
+`src\build\Ocean.exe --check --report check.txt` runs the built-in checks for every storm level, water quality and light setting. It takes a few minutes.
+
+## License
+
+The original project code, models and documentation use the [MIT License](LICENSE). This repository contains no third-party SDKs, runtime DLLs or prebuilt executables. External dependencies retain their own licenses. Before distributing a compiled build, review NVIDIA's redistribution, notice and attribution terms.

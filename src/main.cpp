@@ -1,0 +1,621 @@
+// Ocean - endless storm sea. Win32 window, OpenGL presentation, CUDA water and
+// rendering. One physics step per displayed frame, scaled to the frame time.
+#include <windows.h>
+#include <windowsx.h>
+#include <objidl.h>
+#include <shellapi.h>
+#include <shlwapi.h>
+#include <GL/gl.h>
+#include <cuda_runtime.h>
+#include <cuda_gl_interop.h>
+#include <algorithm>
+namespace Gdiplus {using std::min;using std::max;}   // its headers expect the old macros
+#include <gdiplus.h>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include "sea.h"
+#include "boat.h"
+#include "view.h"
+
+namespace fs=std::filesystem;
+using std::wstring;
+static double now(){return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();}
+static void cu(cudaError_t e,const char* w){if(e!=cudaSuccess)throw std::runtime_error(std::string(w)+" - "+cudaGetErrorString(e));}
+static wstring wide(const std::string& s){return wstring(s.begin(),s.end());}
+
+struct Mood {const wchar_t* name;float storm;};
+static const Mood moods[]={{L"Calm",.18f},{L"Swell",.42f},{L"Rough",.72f},{L"Storm",.98f},{L"Monster storm",1.26f}};
+static const wchar_t* hours[]={L"Gray day",L"Dusk",L"Night"};
+struct Options {
+    int quality=3,mood=2,hour=0,width=1600,height=900,frames=0,warmup=60;
+    bool bench=false,check=false;
+    float yaw=3.36f,pitch=-.12f,height0=4.8f;
+    wstring report,shot;
+    SeaQuality look;
+    int view=0,fine=8;bool boat=true;float range=34.f,row=0,turn=0;      // 0 follow, 1 aboard, 2 free
+};
+static const wchar_t* viewNames[]={L"Following the boat",L"Aboard",L"Free camera"};
+static const wchar_t* dlssNames[]={L"Off",L"Quality",L"Balanced",L"Performance",L"DLAA"};
+static wstring describe(const SeaQuality& q,const SeaStatus& s){
+    std::wostringstream o;
+    if(q.path)o<<L"Path tracing  "<<q.spp<<L" spp, "<<q.bounces<<L" bounces";else o<<L"Fast renderer";
+    if(s.neural){
+        o<<L"    "<<(q.dlss==4?L"":L"DLSS ")<<dlssNames[q.dlss]<<(q.path&&q.rr?L" + Ray Reconstruction":L"")<<L"    drawn at "<<s.w<<L" x "<<s.h;
+    }else o<<L"    DLSS off";
+    return o.str();
+}
+
+// JPEG and PNG textures inside the models.
+static bool decodePicture(const uint8_t* data,size_t bytes,Picture& out){
+    IStream* st=SHCreateMemStream(data,UINT(bytes));if(!st)return false;
+    bool ok=false;
+    {
+        Gdiplus::Bitmap b(st);
+        if(b.GetLastStatus()==Gdiplus::Ok){
+            out.w=int(b.GetWidth());out.h=int(b.GetHeight());
+            Gdiplus::BitmapData d;Gdiplus::Rect r(0,0,out.w,out.h);
+            if(b.LockBits(&r,Gdiplus::ImageLockModeRead,PixelFormat32bppARGB,&d)==Gdiplus::Ok){
+                out.rgba.resize(size_t(out.w)*out.h*4);
+                for(int y=0;y<out.h;y++){const uint8_t* p=static_cast<const uint8_t*>(d.Scan0)+ptrdiff_t(y)*d.Stride;uint8_t* q=&out.rgba[size_t(y)*out.w*4];
+                    for(int x=0;x<out.w;x++,p+=4,q+=4){q[0]=p[2];q[1]=p[1];q[2]=p[0];q[3]=p[3];}}
+                b.UnlockBits(&d);ok=true;
+            }
+        }
+    }
+    st->Release();return ok;
+}
+class App {
+    HINSTANCE inst;HWND hwnd=nullptr;HDC dc=nullptr;HGLRC gl=nullptr;
+    GLuint picture=0,overlay=0;cudaGraphicsResource* link=nullptr;
+    ULONG_PTR gdi=0;
+    Options opt;
+    Sea sea,zone;SeaView view;SeaCamera last;SeaPose oarWas[2];
+    int w=0,h=0,picW=0,picH=0,hudW=0,hudH=0;
+    double camX=80,camZ=80;float yaw,pitch,lift,eyeY=20,storm=1.f,hour=0.f;
+    bool paused=false,help=true,dragging=false,full=false,fresh=true,running=true,shoot=false,stepOnce=false,dirtyHud=true;
+    POINT grab{};WINDOWPLACEMENT place{sizeof(WINDOWPLACEMENT)};
+    bool key[256]{};
+    unsigned frame=0;float clock=0,dt=1.f/60,fps=60;
+    double physicsMs=0,drawMs=0;
+    wstring note;double noteUntil=0;
+    int still=0;
+    Boat boat;SeaModels* models=nullptr;SeaPose boatWas,land;float3 lampSpot{};
+    double landX=0,landZ=0,seenX=0,seenY=20,seenZ=0;     // lighthouse, smoothed boat position
+    float range=26.f,aYaw=0,aPitch=-.16f;                 // follow distance, looking around aboard
+public:
+    App(HINSTANCE i,const Options& o):inst(i),opt(o),yaw(o.yaw),pitch(o.pitch),lift(o.height0),storm(moods[o.mood].storm),hour(float(o.hour)),range(o.range){}
+    ~App(){
+        if(gl){wglMakeCurrent(dc,gl);}
+        if(link)cudaGraphicsUnregisterResource(link);
+        modelsDestroy(models);viewDestroy(view);seaDestroy(zone);seaDestroy(sea);
+        if(gl){if(picture)glDeleteTextures(1,&picture);if(overlay)glDeleteTextures(1,&overlay);wglMakeCurrent(nullptr,nullptr);wglDeleteContext(gl);}
+        if(hwnd){ReleaseDC(hwnd,dc);DestroyWindow(hwnd);}
+        if(gdi)Gdiplus::GdiplusShutdown(gdi);
+    }
+    static LRESULT CALLBACK proc(HWND hw,UINT m,WPARAM a,LPARAM b){
+        App* s=reinterpret_cast<App*>(GetWindowLongPtrW(hw,GWLP_USERDATA));
+        if(m==WM_NCCREATE){SetWindowLongPtrW(hw,GWLP_USERDATA,LONG_PTR(reinterpret_cast<CREATESTRUCTW*>(b)->lpCreateParams));}
+        if(s)return s->message(hw,m,a,b);
+        return DefWindowProcW(hw,m,a,b);
+    }
+    void say(const wstring& t,double seconds=2.2){note=t;noteUntil=now()+seconds;dirtyHud=true;}
+    void look(const wstring& t){still=0;say(t);}
+    void cycle(int& value,std::initializer_list<int> all,bool back){
+        std::vector<int> v(all);
+        int i=int(std::find(v.begin(),v.end(),value)-v.begin()),n=int(v.size());
+        value=v[i>=n?0:(i+(back?n-1:1))%n];
+    }
+    // Light settings. Sharing paths needs path tracing, and Ray Reconstruction
+    // needs both that and a DLSS mode, so turning it on turns those on too.
+    void lightKey(WPARAM a){
+        auto& q=opt.look;const bool back=GetKeyState(VK_SHIFT)<0;
+        switch(a){
+        case 'P':q.path=!q.path;look(q.path?L"Path tracing on":L"Path tracing off");break;
+        case 'N':cycle(q.spp,{1,2,4,8,16,32},back);q.path=true;look(std::to_wstring(q.spp)+(q.spp==1?L" sample per pixel":L" samples per pixel"));break;
+        case 'B':cycle(q.bounces,{2,4,6,8,12},back);q.path=true;look(std::to_wstring(q.bounces)+L" bounces");break;
+        case 'U':cycle(q.dlss,{0,1,2,3,4},back);look(wstring(q.dlss==4?L"":L"DLSS  ")+dlssNames[q.dlss]);break;
+        case 'Y':q.rr=!(q.rr&&q.path&&q.dlss);if(q.rr){q.path=true;if(!q.dlss)q.dlss=1;}
+            look(q.rr?L"Ray Reconstruction on":L"Ray Reconstruction off");break;
+        case VK_OEM_4:case VK_OEM_6:
+            q.clarity=std::clamp(q.clarity*(a==VK_OEM_6?1.25f:.8f),.4f,3.f);
+            look(L"Water clarity  "+std::to_wstring(int(q.clarity*100+.5f))+L"%");break;
+        }
+    }
+    void mood(int m){opt.mood=std::clamp(m,0,4);seaStorm(sea,moods[opt.mood].storm);say(moods[opt.mood].name);}
+    void quality(int q){
+        static const wchar_t* names[]={L"",L"Low",L"Medium",L"High",L"Ultra"};
+        q=q>4?2:q;const int before=sea.R;
+        cudaDeviceSynchronize();seaDestroy(zone);seaDestroy(sea);viewDestroy(view);
+        try{seaCreate(sea,q,storm);viewCreate(view,q);}
+        catch(const std::exception&){
+            if(!before)throw;
+            q=before;seaCreate(sea,q,storm);viewCreate(view,q);
+        }
+        seaStorm(sea,moods[opt.mood].storm);
+        viewSurface(view,sea);fineWater(opt.fine);opt.quality=q;fresh=true;say(wstring(L"Quality  ")+names[q]);
+    }
+    // Cells per metre of the water that travels with the boat. 0 turns it off.
+    void fineWater(int r){
+        cudaDeviceSynchronize();seaDestroy(zone);opt.fine=r;
+        if(!r||!boat.ready)return;
+        try{zoneCreate(zone,r);}
+        catch(const std::exception&){seaDestroy(zone);opt.fine=0;say(L"Not enough video memory for the fine water",5);}
+    }
+    wstring fineName()const{return zone.impl?wstring(L"Fine water  ")+(opt.fine==6?L"8.3":opt.fine==8?L"6.3":L"5")+L" cm cells":wstring(L"Fine water off");}
+    void restart(){storm=moods[opt.mood].storm;seaReset(sea,storm);zone.fresh=true;viewSurface(view,sea);fresh=true;say(L"New sea");}
+    void fullscreen(){
+        full=!full;
+        LONG style=GetWindowLongW(hwnd,GWL_STYLE);
+        if(full){
+            GetWindowPlacement(hwnd,&place);
+            MONITORINFO mi{sizeof mi};GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mi);
+            SetWindowLongW(hwnd,GWL_STYLE,style&~WS_OVERLAPPEDWINDOW);
+            SetWindowPos(hwnd,HWND_TOP,mi.rcMonitor.left,mi.rcMonitor.top,mi.rcMonitor.right-mi.rcMonitor.left,
+                         mi.rcMonitor.bottom-mi.rcMonitor.top,SWP_NOOWNERZORDER|SWP_FRAMECHANGED);
+        }else{
+            SetWindowLongW(hwnd,GWL_STYLE,style|WS_OVERLAPPEDWINDOW);SetWindowPlacement(hwnd,&place);
+            SetWindowPos(hwnd,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOOWNERZORDER|SWP_FRAMECHANGED);
+        }
+    }
+    LRESULT message(HWND hw,UINT m,WPARAM a,LPARAM b){
+        switch(m){
+        case WM_CLOSE:running=false;return 0;
+        case WM_ERASEBKGND:return 1;
+        case WM_SIZE:if(a!=SIZE_MINIMIZED){w=LOWORD(b);h=HIWORD(b);dirtyHud=true;}else w=h=0;return 0;
+        case WM_KILLFOCUS:std::fill_n(key,256,false);return 0;
+        case WM_LBUTTONDOWN:dragging=true;grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};SetCapture(hw);return 0;
+        case WM_LBUTTONUP:dragging=false;ReleaseCapture();return 0;
+        case WM_MOUSEMOVE:if(dragging){
+            if(opt.view==1&&boat.ready){aYaw-=(GET_X_LPARAM(b)-grab.x)*.0032f;aPitch=std::clamp(aPitch+(GET_Y_LPARAM(b)-grab.y)*.0032f,-1.3f,1.f);grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};return 0;}
+            yaw+=(GET_X_LPARAM(b)-grab.x)*-.0032f;pitch=std::clamp(pitch+(GET_Y_LPARAM(b)-grab.y)*.0032f,-1.35f,1.0f);
+            grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};}return 0;
+        case WM_MOUSEWHEEL:if(opt.view==0&&boat.ready){range=std::clamp(range*std::pow(1.12f,-GET_WHEEL_DELTA_WPARAM(a)/120.f),9.f,120.f);return 0;}
+            lift=std::clamp(lift*std::pow(1.12f,-GET_WHEEL_DELTA_WPARAM(a)/120.f),1.6f,40.f);return 0;
+        case WM_KEYUP:key[a&255]=false;return 0;
+        case WM_KEYDOWN:{
+            bool first=!(b&(1<<30));key[a&255]=true;
+            if(!first)return 0;
+            if(a>='1'&&a<='5')mood(int(a-'1'));
+            else switch(a){
+                case VK_ESCAPE:if(full)fullscreen();else running=false;break;
+                case VK_SPACE:paused=!paused;dirtyHud=true;break;
+                case VK_RIGHT:if(paused)stepOnce=true;break;
+                case 'R':restart();break;
+                case 'T':if(boat.ready){launch();say(L"Boat dropped");}break;
+                case 'F':if(boat.ready){fineWater(opt.fine==0?6:opt.fine==6?8:opt.fine==8?10:0);look(fineName());}break;
+                case 'C':if(boat.ready){opt.view=(opt.view+1)%3;fresh=true;say(viewNames[opt.view]);}break;
+                case 'L':opt.hour=(opt.hour+1)%3;say(hours[opt.hour]);break;
+                case 'Q':quality(opt.quality+1);break;
+                case 'P':case 'N':case 'B':case 'U':case 'Y':case VK_OEM_4:case VK_OEM_6:lightKey(a);break;
+                case 'H':help=!help;dirtyHud=true;break;
+                case VK_F11:fullscreen();break;
+                case VK_F12:shoot=true;break;
+            }
+            return 0;}
+        }
+        return DefWindowProcW(hw,m,a,b);
+    }
+    void open(){
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        Gdiplus::GdiplusStartupInput in;Gdiplus::GdiplusStartup(&gdi,&in,nullptr);
+        WNDCLASSW c{};c.style=CS_OWNDC;c.lpfnWndProc=proc;c.hInstance=inst;c.lpszClassName=L"OceanStormWindow";
+        c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hIcon=LoadIconW(inst,MAKEINTRESOURCEW(101));RegisterClassW(&c);
+        RECT r{0,0,opt.width,opt.height};DWORD style=WS_OVERLAPPEDWINDOW;AdjustWindowRect(&r,style,FALSE);
+        RECT desk{};SystemParametersInfoW(SPI_GETWORKAREA,0,&desk,0);
+        int ww=r.right-r.left,hh=r.bottom-r.top;
+        if(!opt.bench&&!opt.check){ww=std::min<int>(ww,desk.right-desk.left);hh=std::min<int>(hh,desk.bottom-desk.top);}
+        hwnd=CreateWindowExW(0,c.lpszClassName,L"Ocean",style,desk.left+std::max<int>(0,(desk.right-desk.left-ww)/2),
+            desk.top+std::max<int>(0,(desk.bottom-desk.top-hh)/2),ww,hh,nullptr,nullptr,inst,this);
+        if(!hwnd)throw std::runtime_error("Window creation failed");
+        dc=GetDC(hwnd);
+        PIXELFORMATDESCRIPTOR p{};p.nSize=sizeof p;p.nVersion=1;p.dwFlags=PFD_DRAW_TO_WINDOW|PFD_SUPPORT_OPENGL|PFD_DOUBLEBUFFER;
+        p.iPixelType=PFD_TYPE_RGBA;p.cColorBits=32;
+        int f=ChoosePixelFormat(dc,&p);
+        if(!f||!SetPixelFormat(dc,f,&p)||!(gl=wglCreateContext(dc))||!wglMakeCurrent(dc,gl))throw std::runtime_error("OpenGL is unavailable");
+        // Run CUDA on the GPU that drives this window.
+        int dev[4]{};unsigned n=0;
+        if(cudaGLGetDevices(&n,dev,4,cudaGLDeviceListAll)!=cudaSuccess||!n)throw std::runtime_error("The display must be driven by an NVIDIA GPU");
+        cu(cudaSetDevice(dev[0]),"Selecting the GPU");
+        typedef BOOL(WINAPI*Swap)(int);
+        if(auto swap=reinterpret_cast<Swap>(wglGetProcAddress("wglSwapIntervalEXT")))swap(opt.bench||opt.check?0:1);
+        glGenTextures(1,&picture);glGenTextures(1,&overlay);
+        RECT client;GetClientRect(hwnd,&client);w=client.right;h=client.bottom;
+        if(opt.bench||opt.check){w=opt.width;h=opt.height;}
+        else{ShowWindow(hwnd,SW_SHOW);splash();}
+        loadModels();quality(opt.quality);if(boat.ready)launch(true);note.clear();
+    }
+    // The three models sit next to the app, so a new export from Blender only
+    // needs to be copied over them.
+    void loadModels(){
+        if(!opt.boat)return;
+        wchar_t self[MAX_PATH]{};GetModuleFileNameW(nullptr,self,MAX_PATH);
+        fs::path dir=fs::path(self).parent_path()/L"models";
+        const MeshModel b=meshLoad((dir/L"Rowboat.glb").wstring(),decodePicture,4096),l=meshLoad((dir/L"Lighthouse.glb").wstring(),decodePicture,2048),
+                        k=meshLoad((dir/L"Island.glb").wstring(),decodePicture,2048);
+        const MeshModel* all[3]={&b,&l,&k};models=modelsCreate(all);
+        const float3* p=l.spot("Lamp_Centre");if(!p)throw std::runtime_error("Lighthouse.glb has no Lamp_Centre marker.");
+        lampSpot=*p;boat.load(b);
+        land.on=true;landX=camX-290*.96;landZ=camZ-290*.28;
+        // The door looks towards the open sea where you start.
+        land.az=make_float3(.891f,0,.454f);land.ax=make_float3(land.az.z,0,-land.az.x);
+    }
+    void launch(bool first=false){
+        double x=boat.x,z=boat.z;
+        if(first){x=camX;z=camZ;}else if(opt.view==2){x=camX+std::cos(yaw)*20;z=camZ+std::sin(yaw)*20;}
+        float a=float(x-SeaL*std::floor(x/SeaL)),b=float(z-SeaL*std::floor(z/SeaL));
+        boat.drop(x,view.look.highest(a,b,6.f)+(first?2.2f:4.5f),z,2.75f);
+        if(first){seenX=boat.x;seenY=boat.y;seenZ=boat.z;}
+        boatWas=pose();oarWas[0]=oarPose(0);oarWas[1]=oarPose(1);still=0;zone.fresh=true;
+    }
+    SeaPose oarPose(int k)const{SeaPose p;p.on=boat.ready;boat.oarAxes(k,p.o,p.ax,p.ay,p.az);return p;}
+    SeaPose pose()const{
+        SeaPose p;p.on=boat.ready;boat.axes(p.ax,p.ay,p.az);const float3 q=boat.com;
+        p.o=make_float3(float(boat.x-p.ax.x*q.x-p.ay.x*q.y-p.az.x*q.z),float(boat.y-p.ax.y*q.x-p.ay.y*q.y-p.az.y*q.z),float(boat.z-p.ax.z*q.x-p.ay.z*q.y-p.az.z*q.z));
+        return p;
+    }
+    void splash(){
+        glViewport(0,0,w,h);glClearColor(.05f,.07f,.08f,1);glClear(GL_COLOR_BUFFER_BIT);SwapBuffers(dc);
+    }
+    static void filter(GLint f){
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,f);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,f);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,0x812F);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,0x812F);
+    }
+    void target(){
+        if(picW==w&&picH==h)return;
+        if(link){cudaGraphicsUnregisterResource(link);link=nullptr;}
+        glBindTexture(GL_TEXTURE_2D,picture);
+        glTexImage2D(GL_TEXTURE_2D,0,0x8058,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);filter(GL_NEAREST);
+        cu(cudaGraphicsGLRegisterImage(&link,picture,GL_TEXTURE_2D,cudaGraphicsRegisterFlagsWriteDiscard),"Sharing the window image");
+        picW=w;picH=h;fresh=true;
+    }
+    static void quad(float x0,float y0,float x1,float y1){
+        glBegin(GL_QUADS);glTexCoord2f(0,0);glVertex2f(x0,y0);glTexCoord2f(1,0);glVertex2f(x1,y0);
+        glTexCoord2f(1,1);glVertex2f(x1,y1);glTexCoord2f(0,1);glVertex2f(x0,y1);glEnd();
+    }
+    void drawHud(){
+        using namespace Gdiplus;
+        const float k=GetDpiForWindow(hwnd)/96.f;
+        hudW=int(760*k);hudH=int(340*k);
+        Bitmap bmp(hudW,hudH,PixelFormat32bppPARGB);
+        {
+            Graphics g(&bmp);g.SetSmoothingMode(SmoothingModeAntiAlias);g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);g.Clear(Color(0,0,0,0));
+            auto text=[&](float x,float y,float size,bool bold,const wstring& t,BYTE alpha=235){
+                Font f(L"Segoe UI",size*k,bold?FontStyleBold:FontStyleRegular,UnitPixel);
+                const bool ink=hour<.55f;      // dark text on the pale day sky
+                SolidBrush d(ink?Color(BYTE(alpha*.45f),255,255,255):Color(BYTE(alpha*.55f),0,8,12)),b(ink?Color(alpha,26,38,42):Color(alpha,232,238,240));
+                g.DrawString(t.c_str(),-1,&f,PointF(x*k+k,y*k+k),&d);g.DrawString(t.c_str(),-1,&f,PointF(x*k,y*k),&b);
+            };
+            text(18,12,25,true,L"Ocean");
+            wstring s=wstring(moods[opt.mood].name)+L"    "+hours[opt.hour]+(paused?L"    Paused":L"");
+            text(20,45,15,false,s);
+            const float k2=boat.ready?19.f:0.f;
+            if(help){
+                std::wostringstream a;a<<std::fixed<<std::setprecision(0)<<fps<<L" fps    "<<std::setprecision(1)<<sea.count*1e-6<<L"M particles";
+                text(20,66,13,false,a.str(),205);
+                text(20,84,13,false,describe(opt.look,view.status),205);
+                if(boat.ready)text(20,103,13,false,wstring(viewNames[opt.view])+L"    "+fineName()+(boat.upright()<0?L"    Capsized! Press T":L""),205);
+                text(20,114+k2,13,false,L"1 \u2013 5   calm to monster storm",205);
+                text(20,133+k2,13,false,boat.ready?L"W A S D   row       C   camera       T   drop the boat again       Drag   look       Scroll   distance":L"W A S D   move       Drag   look       Scroll   height",205);
+                text(20,152+k2,13,false,L"L   day, dusk, night       Q   quality       R   new sea       Space   pause",205);
+                text(20,171+k2,13,false,L"P   path tracing       N   samples       B   bounces       [  ]   water clarity",205);
+                text(20,190+k2,13,false,L"U   DLSS mode       Y   Ray Reconstruction       F   fine water",205);
+                text(20,209+k2,13,false,L"F11   fullscreen       F12   screenshot       H   hide this",205);
+            }
+            if(now()<noteUntil)text(20,help?242.f+k2:74.f,17,true,note);
+        }
+        BitmapData d;Rect r(0,0,hudW,hudH);
+        bmp.LockBits(&r,ImageLockModeRead,PixelFormat32bppPARGB,&d);
+        glBindTexture(GL_TEXTURE_2D,overlay);glPixelStorei(GL_UNPACK_ROW_LENGTH,d.Stride/4);
+        glTexImage2D(GL_TEXTURE_2D,0,0x8058,hudW,hudH,0,0x80E1,GL_UNSIGNED_BYTE,d.Scan0);filter(GL_LINEAR);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH,0);bmp.UnlockBits(&d);
+        dirtyHud=false;
+    }
+    void moveCamera(float t){
+        if(boat.ready&&opt.view<2){
+            // Trail the boat smoothly, over the wave tops.
+            float k=1.f-std::exp(-t*7.f);if(fresh)k=1;
+            seenX+=(boat.x-seenX)*k;seenY+=(boat.y-seenY)*(1.f-std::exp(-t*(fresh?1e3f:3.f)));seenZ+=(boat.z-seenZ)*k;
+            keepNear();
+            if(opt.view==1){camX=boat.x;camZ=boat.z;eyeY=float(boat.y);return;}
+            camX=seenX-std::cos(yaw)*std::cos(pitch)*range;camZ=seenZ-std::sin(yaw)*std::cos(pitch)*range;
+            float x=float(camX-SeaL*std::floor(camX/SeaL)),z=float(camZ-SeaL*std::floor(camZ/SeaL));
+            float want=float(seenY)+2.6f-std::sin(pitch)*range+range*.20f,floor=view.look.highest(x,z,3.f)+1.2f;
+            want=std::max(want,floor);eyeY=fresh?want:eyeY+(want-eyeY)*(1.f-std::exp(-t*5.f));eyeY=std::max(eyeY,floor-.4f);
+            if(paused&&std::abs(want-eyeY)<.01f)eyeY=want;
+            return;
+        }
+        float f=float(key['W'])-float(key['S']),r=float(key['D'])-float(key['A']);
+        float speed=(key[VK_SHIFT]?40.f:12.f)*t;
+        camX+=(f*std::cos(yaw)-r*std::sin(yaw))*speed;camZ+=(f*std::sin(yaw)+r*std::cos(yaw))*speed;
+        keepNear();
+        const bool jump=fresh&&frame==0;
+        // Ride the swell with a little lag, but never let a crest swallow the view.
+        float x=float(camX-SeaL*std::floor(camX/SeaL)),z=float(camZ-SeaL*std::floor(camZ/SeaL));
+        float want=.88f*view.look.height(x,z)+.12f*SeaDepth+lift,floor=view.look.highest(x,z,3.f)+1.1f;
+        want=std::max(want,floor);
+        float rate=want>eyeY?6.f:4.f;
+        eyeY=jump?want:eyeY+(want-eyeY)*(1.f-std::exp(-rate*t));
+        eyeY=std::max(eyeY,floor-.5f);
+        if(paused&&std::abs(want-eyeY)<.01f)eyeY=want;    // come to rest
+    }
+    // Stay near the origin so that long trips keep full precision, and keep the
+    // lighthouse on the horizon: it gives way before you reach it.
+    void keepNear(){
+        constexpr double lap=SeaL*64;
+        const bool on=boat.ready&&opt.view<2;
+        double x=on?boat.x:camX,z=on?boat.z:camZ,mx=-lap*std::floor(x/lap),mz=-lap*std::floor(z/lap);
+        if(std::abs(mx)>1||std::abs(mz)>1){camX+=mx;camZ+=mz;boat.x+=mx;boat.z+=mz;seenX+=mx;seenZ+=mz;landX+=mx;landZ+=mz;fresh=true;x+=mx;z+=mz;}
+        double dx=landX-x,dz=landZ-z,d=std::sqrt(dx*dx+dz*dz),want=std::clamp(d,235.,330.);
+        if(d>1&&want!=d){landX=x+dx*want/d;landZ=z+dz*want/d;}
+    }
+    SeaCamera camera()const{
+        SeaCamera c;
+        if(boat.ready&&opt.view==1){
+            // Seated. The head follows about half of the rolling.
+            SeaPose p=pose();auto unit=[](float3 v){float l=1.f/std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);return make_float3(v.x*l,v.y*l,v.z*l);};
+            auto cross=[](float3 a,float3 b){return make_float3(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x);};
+            float3 up=unit(make_float3(p.ay.x*.5f,.5f+p.ay.y*.5f+1e-3f,p.ay.z*.5f)),fw=p.ax,side=unit(cross(fw,up));fw=cross(up,side);
+            float ca=std::cos(aYaw),sa=std::sin(aYaw),cb=std::cos(aPitch),sb=std::sin(aPitch);
+            float3 g=make_float3(fw.x*ca+side.x*sa,fw.y*ca+side.y*sa,fw.z*ca+side.z*sa),s=make_float3(side.x*ca-fw.x*sa,side.y*ca-fw.y*sa,side.z*ca-fw.z*sa);
+            float3 look=make_float3(g.x*cb+up.x*sb,g.y*cb+up.y*sb,g.z*cb+up.z*sb),u=cross(s,look);
+            const float3 q=make_float3(-3.6f,5.6f,0.f);
+            float3 e=make_float3(p.o.x+p.ax.x*q.x+p.ay.x*q.y,p.o.y+p.ax.y*q.x+p.ay.y*q.y,p.o.z+p.ax.z*q.x+p.ay.z*q.y);
+            c.eye[0]=e.x;c.eye[1]=e.y;c.eye[2]=e.z;
+            const float3* from[]={&look,&s,&u};float* to[]={c.fwd,c.right,c.up};for(int i=0;i<3;i++){to[i][0]=from[i]->x;to[i][1]=from[i]->y;to[i][2]=from[i]->z;}
+            c.focus=.62f*std::max(float(w),h*1.6f);return c;
+        }
+        float a=std::cos(yaw),b=std::sin(yaw),p=std::cos(pitch),q=std::sin(pitch);
+        float fw[]={a*p,q,b*p},r[]={-b,0,a},u[]={-a*q,p,-b*q};
+        for(int i=0;i<3;i++){c.fwd[i]=fw[i];c.right[i]=r[i];c.up[i]=u[i];}
+        c.eye[0]=float(camX);c.eye[1]=eyeY;c.eye[2]=float(camZ);   // moveCamera keeps these small
+        c.focus=.62f*std::max(float(w),h*1.6f);return c;
+    }
+    void save(const uchar4* pixels,const wstring& name){
+        std::vector<uchar4> a(size_t(w)*h);
+        cu(cudaMemcpy(a.data(),pixels,a.size()*4,cudaMemcpyDeviceToHost),"Reading the picture");
+        for(auto& c:a)std::swap(c.x,c.z);
+        Gdiplus::Bitmap b(w,h,w*4,PixelFormat32bppRGB,reinterpret_cast<BYTE*>(a.data()));
+        CLSID png;CLSIDFromString(L"{557cf406-1a04-11d3-9a73-0000f81ef32e}",&png);
+        if(b.Save(name.c_str(),&png)!=Gdiplus::Ok)throw std::runtime_error("Could not save the picture");
+    }
+    wstring shotName(){
+        wchar_t* home=nullptr;size_t n=0;_wdupenv_s(&home,&n,L"USERPROFILE");
+        fs::path dir=home?fs::path(home)/L"Pictures":fs::path(L".");free(home);
+        if(!fs::exists(dir))dir=L".";
+        for(int i=1;;i++){auto p=dir/(L"Ocean "+std::to_wstring(i)+L".png");if(!fs::exists(p))return p.wstring();}
+    }
+    // Runs one frame. Returns the picture so tests can inspect it.
+    const uchar4* tick(float wall,bool timed){
+        const bool step=!paused||stepOnce;stepOnce=false;
+        hour+=(opt.hour-hour)*(1.f-std::exp(-wall*1.1f));
+        if(std::abs(opt.hour-hour)<.002f)hour=float(opt.hour);
+        double a=now();
+        if(step){
+            // The forcing changes over a few seconds, like a squall arriving.
+            storm+=(moods[opt.mood].storm-storm)*(1.f-std::exp(-wall*.8f));seaStorm(sea,storm);
+            if(boat.ready){
+                const bool hands=opt.view<2;
+                float ahead=hands?float(key['W'])-float(key['S']):0.f,turn=hands?float(key['D'])-float(key['A']):0.f;
+                boat.row(ahead+opt.row,turn+opt.turn);
+                auto level=[this](double x,double z){return view.look.height(float(x-SeaL*std::floor(x/SeaL)),float(z-SeaL*std::floor(z/SeaL)));};
+                boat.step(sea,zone.impl?&zone:nullptr,viewVolume(view),wall,level);
+            }else seaStep(sea,wall);
+            viewSurface(view,sea,zone.impl?&zone:nullptr);clock+=wall;
+            if(clock>7200.f)clock=0;
+        }
+        moveCamera(wall);
+        if(timed){cudaDeviceSynchronize();physicsMs=(now()-a)*1000;a=now();}
+        SeaFrame f;f.w=w;f.h=h;f.cam=camera();f.prev=fresh?f.cam:last;f.time=clock;f.storm=storm;f.hour=hour;f.reset=fresh;f.index=frame++;
+        if(models){
+            f.models=models;f.boat=pose();f.boat0=fresh?f.boat:boatWas;boatWas=f.boat;f.zone=zone.impl?&zone:nullptr;
+            for(int k=0;k<2;k++){f.oar[k]=oarPose(k);f.oar0[k]=fresh?f.oar[k]:oarWas[k];oarWas[k]=f.oar[k];}
+            land.o=make_float3(float(landX),SeaDepth+19.6f,float(landZ));f.land=land;
+            f.lamp=make_float3(land.o.x+land.ax.x*lampSpot.x+land.az.x*lampSpot.z,land.o.y+lampSpot.y,land.o.z+land.ax.z*lampSpot.x+land.az.z*lampSpot.z);
+        }
+        f.look=opt.look;f.delta=step?wall:0.f;
+        // A paused, untouched view keeps gathering light and cleans itself up.
+        const bool rest=!step&&!fresh&&std::memcmp(&f.cam,&last,sizeof last)==0&&hour==float(opt.hour);
+        still=rest?std::min(still+1,4096):0;f.still=still;
+        const uchar4* p=viewDraw(view,sea,f);
+        if(!view.status.problem.empty()){
+            if(opt.bench||opt.check)throw std::runtime_error(view.status.problem);
+            opt.look.dlss=0;opt.look.rr=false;say(L"DLSS is off.  "+wide(view.status.problem),9);
+        }
+        last=f.cam;fresh=false;
+        if(timed){cudaDeviceSynchronize();drawMs=(now()-a)*1000;}
+        return p;
+    }
+    void show(const uchar4* p){
+        target();
+        cu(cudaGraphicsMapResources(1,&link),"Mapping the window image");
+        cudaArray_t arr{};cudaError_t e=cudaGraphicsSubResourceGetMappedArray(&arr,link,0,0);
+        if(e==cudaSuccess)e=cudaMemcpy2DToArrayAsync(arr,0,0,p,size_t(w)*4,size_t(w)*4,h,cudaMemcpyDeviceToDevice);
+        cudaGraphicsUnmapResources(1,&link);cu(e,"Copying the picture");
+        glViewport(0,0,w,h);glMatrixMode(GL_PROJECTION);glLoadIdentity();glOrtho(0,w,h,0,-1,1);glMatrixMode(GL_MODELVIEW);glLoadIdentity();
+        glEnable(GL_TEXTURE_2D);glColor4f(1,1,1,1);glDisable(GL_BLEND);
+        glBindTexture(GL_TEXTURE_2D,picture);quad(0,0,float(w),float(h));
+        if(dirtyHud)drawHud();
+        glEnable(GL_BLEND);glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+        glBindTexture(GL_TEXTURE_2D,overlay);quad(0,0,float(hudW),float(hudH));
+        SwapBuffers(dc);
+    }
+    int loop(){
+        double before=now(),hudAt=0;bool noted=false;
+        while(running){
+            MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}
+            if(!running)break;
+            if(w<64||h<64){Sleep(20);before=now();continue;}
+            double t=now(),real=t-before;before=t;
+            // Follow the display rate smoothly. Slow frames slow the sea down.
+            float goal=std::clamp(float(real),1.f/165,1.f/40);
+            dt+=(goal-dt)*.08f;fps+=(1.f/std::max(1e-3f,float(real))-fps)*.05f;
+            target();
+            const uchar4* p=tick(dt,false);
+            if(shoot){shoot=false;auto n=shotName();save(p,n);say(L"Saved to Pictures");}
+            bool noting=t<noteUntil;
+            if(t-hudAt>.5||noting!=noted){hudAt=t;noted=noting;dirtyHud=true;}
+            show(p);
+        }
+        return 0;
+    }
+    int bench(){
+        std::ofstream log(fs::path(opt.report.empty()?L"Ocean-benchmark.txt":opt.report));
+        log<<std::fixed<<std::setprecision(2);
+        for(int i=0;i<opt.warmup;i++)tick(1.f/60,false);
+        cudaDeviceSynchronize();
+        double physics=0,draw=0;std::vector<double> all;const uchar4* p=nullptr;
+        for(int i=0;i<opt.frames;i++){double a=now();p=tick(1.f/60,true);physics+=physicsMs;draw+=drawMs;all.push_back((now()-a)*1000);}
+        std::sort(all.begin(),all.end());
+        double mean=0;for(double a:all)mean+=a;mean/=all.size();
+        auto h0=seaHealth(sea);
+        cudaDeviceProp d{};cudaGetDeviceProperties(&d,0);
+        log<<"Ocean 1.4    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
+           <<fs::path(describe(opt.look,view.status)).string()<<"\n"
+           <<sea.count<<" particles    "<<(seaBytes(sea)+seaBytes(zone)+viewBytes(view)+modelsBytes(models))/1048576.<<" MiB\n"
+           <<"Mean ms    water and surface "<<physics/opt.frames<<"    drawing "<<draw/opt.frames<<"    frame "<<mean<<"    p95 "<<all[size_t(all.size()*.95)]<<"\n"
+           <<"Throughput "<<1000/mean<<" fps\n"
+           <<"Invalid "<<h0.invalid<<"    Outside "<<h0.outside<<"    Spray "<<h0.spray<<" of "<<sea.cap<<"    Mean height "<<h0.y<<"    Peak speed "<<h0.peak<<"\n";
+        if(zone.impl){auto z=seaHealth(zone);log<<fs::path(fineName()).string()<<"    "<<zone.count-int(z.spare)<<" fine particles    invalid "<<z.invalid<<" outside "<<z.outside<<" spray "<<z.spray<<"\n";if(z.invalid||z.outside)return 1;}
+        if(boat.ready)log<<"Boat at "<<boat.x<<" "<<boat.y<<" "<<boat.z<<"    upright "<<boat.upright()<<"    speed "<<std::sqrt(Boat::dot(boat.v,boat.v))<<"\n";
+        if(!opt.shot.empty())save(p,opt.shot);
+        return h0.invalid||h0.outside?1:0;
+    }
+    // Drives the visible path as well: every mood, quality change, reset, pause.
+    int check(){
+        std::ofstream log(fs::path(opt.report.empty()?L"Ocean-check.txt":opt.report));
+        auto verify=[&](const char* what){
+            auto a=seaHealth(sea);
+            log<<what<<"    invalid "<<a.invalid<<" outside "<<a.outside<<" mean height "<<a.y<<" peak "<<a.peak<<" spray "<<a.spray<<std::endl;
+            if(a.invalid||a.outside||a.y<5||a.y>8)throw std::runtime_error(std::string("Check failed: ")+what);
+        };
+        const int startView=opt.view;opt.view=2;
+        for(int m=0;m<5;m++){opt.hour=m%3;mood(m);for(int i=0;i<90;i++)show(tick(i%7?1.f/60:1.f/40,false));verify("mood");}
+        for(int q=1;q<=4;q++){quality(q);for(int i=0;i<40;i++)show(tick(1.f/60,false));verify("quality");}
+        quality(3);restart();show(tick(1.f/60,false));verify("reset");
+        paused=true;int before=sea.frame;for(int i=0;i<5;i++)show(tick(1.f/60,false));
+        if(sea.frame!=before)throw std::runtime_error("Pause failed");
+        stepOnce=true;tick(1.f/60,false);if(sea.frame!=before+1)throw std::runtime_error("Single step failed");
+        paused=false;camX=SeaL*64-3;camZ=2;key['W']=true;yaw=-.4f;for(int i=0;i<30;i++)show(tick(1.f/60,false));verify("far travel");key['W']=false;
+        if(camX>SeaL*2||camZ<SeaL*60)throw std::runtime_error("The sea did not wrap around");
+        if(boat.ready){
+            auto afloat=[&](const char* what){
+                log<<what<<"    boat height "<<boat.y<<" upright "<<boat.upright()<<" speed "<<std::sqrt(Boat::dot(boat.v,boat.v))<<" wet "<<boat.wet<<std::endl;
+                if(!std::isfinite(boat.x+boat.y+boat.z)||boat.y<4||boat.y>26)throw std::runtime_error(std::string("The boat is lost: ")+what);
+            };
+            opt.view=0;mood(0);for(int i=0;i<200;i++)show(tick(1.f/60,false));launch();for(int i=0;i<300;i++)show(tick(1.f/60,false));afloat("calm water");
+            if(boat.upright()<.9f||boat.wet<.2f)throw std::runtime_error("The boat does not float level in calm water");
+            verify("boat in calm water");
+            mood(4);for(int i=0;i<900;i++){opt.view=i/300;show(tick(i%5?1.f/60:1.f/40,false));if(i%300==299)afloat("monster storm");}
+            verify("boat in a monster storm");
+            boat.drop(boat.x,view.look.peak+3,boat.z,1.f,3.f);zone.fresh=true;for(int i=0;i<200;i++)show(tick(1.f/60,false));afloat("dropped upside down");
+            // Rowing on a fresh calm sea, compared with a boat left to drift there:
+            // forwards, then a turn, with every fineness of water.
+            opt.view=0;mood(0);
+            for(int r:{0,6,8,10}){
+                double went[2];SeaPose p;float h0=0;
+                fineWater(r);
+                for(int rows=0;rows<2;rows++){
+                    restart();launch();for(int i=0;i<120;i++)show(tick(1.f/60,false));
+                    double x=boat.x,z=boat.z;p=pose();h0=std::atan2(p.ax.z,p.ax.x);
+                    key['W']=rows>0;for(int i=0;i<420;i++)show(tick(1.f/60,false));
+                    went[rows]=((boat.x-x)*p.ax.x+(boat.z-z)*p.ax.z)*.25;
+                }
+                const double ahead=went[1]-went[0];
+                key['D']=true;key['W']=false;for(int i=0;i<300;i++)show(tick(1.f/60,false));key['D']=false;
+                p=pose();float turned=std::atan2(p.ax.z,p.ax.x)-h0;turned-=6.2831853f*std::rint(turned/6.2831853f);
+                log<<fs::path(fineName()).string()<<"    went "<<went[1]<<" m ahead in 7 s rowing, "<<went[0]<<" m drifting, then turned "<<turned*57.3f<<" degrees to starboard    fine particles "<<zone.count;
+                if(zone.impl){auto q=seaHealth(zone);log<<" invalid "<<q.invalid<<" outside "<<q.outside<<" spray "<<q.spray;if(q.invalid||q.outside)throw std::runtime_error("The fine water broke");}
+                log<<std::endl;afloat("rowing");verify("rowing");
+                if(ahead<2||turned<.1f)throw std::runtime_error("Rowing does not work");
+                if(r&&!zone.impl)throw std::runtime_error("The fine water did not start");
+            }
+            fineWater(8);
+            opt.view=0;boat.drop(SeaL*64-1,20,3,0);zone.fresh=true;boat.v.x=60;for(int i=0;i<60;i++)show(tick(1.f/60,false));afloat("across the edge of the map");
+            if(boat.x>SeaL*8)throw std::runtime_error("The boat did not wrap around");
+            opt.view=startView;launch();fresh=true;
+        }
+        w=900;h=700;for(int i=0;i<5;i++)show(tick(1.f/144,false));verify("resize");
+        // Every way of drawing must give the same picture, apart from sharpness.
+        w=1280;h=720;opt.hour=0;hour=0;mood(2);for(int i=0;i<30;i++)show(tick(1.f/60,false));
+        const SeaQuality before2=opt.look;
+        auto light=[&](const uchar4* p){
+            std::vector<uchar4> a(size_t(w)*h);cu(cudaMemcpy(a.data(),p,a.size()*4,cudaMemcpyDeviceToHost),"Reading the picture");
+            double sum=0;for(auto& c:a)sum+=.2126*c.x+.7152*c.y+.0722*c.z;return sum/a.size();
+        };
+        double fast=0;
+        for(int path=0;path<2;path++)for(int dlss=0;dlss<5;dlss++)for(int rr=0;rr<=(path&&dlss?1:0);rr++){
+            opt.look=SeaQuality{};opt.look.path=path!=0;opt.look.dlss=dlss;opt.look.rr=rr!=0;
+            const uchar4* p=nullptr;for(int i=0;i<16;i++)show(p=tick(1.f/60,false));
+            const double b=light(p);if(!path&&!dlss)fast=b;
+            log<<fs::path(describe(opt.look,view.status)).string()<<"    brightness "<<b<<std::endl;
+            if((dlss>0)!=view.status.neural)throw std::runtime_error("DLSS did not run");
+            if(std::abs(b-fast)>.10*fast)throw std::runtime_error("A renderer changed the brightness of the picture");
+        }
+        for(int spp:{2,8,32})for(int bounces:{2,12}){
+            opt.look=SeaQuality{};opt.look.path=true;opt.look.spp=spp;opt.look.bounces=bounces;opt.look.dlss=3;opt.look.rr=true;
+            const uchar4* p=nullptr;for(int i=0;i<4;i++)show(p=tick(1.f/60,false));
+            log<<fs::path(describe(opt.look,view.status)).string()<<"    brightness "<<light(p)<<std::endl;
+        }
+        w=1000;h=620;for(int i=0;i<4;i++)show(tick(1.f/60,false));
+        if(!view.status.neural)throw std::runtime_error("DLSS stopped after a resize");
+        opt.look=before2;verify("light settings");
+        log<<"All checks passed."<<std::endl;return 0;
+    }
+    int run(){open();return opt.check?check():opt.bench?bench():loop();}
+};
+
+int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
+    Options o;
+    o.look.path=o.look.rr=true;o.look.dlss=1;      // the best looking set that stays fast
+    try{
+        int n=0;wchar_t** a=CommandLineToArgvW(GetCommandLineW(),&n);
+        for(int i=1;i<n;i++){
+            wstring k=a[i];
+            auto next=[&]()->wstring{if(++i>=n)throw std::runtime_error("Missing value after an option");return a[i];};
+            if(k==L"--quality")o.quality=std::clamp(std::stoi(next()),1,4);
+            else if(k==L"--storm")o.mood=std::clamp(std::stoi(next()),1,5)-1;
+            else if(k==L"--hour")o.hour=std::clamp(std::stoi(next()),0,2);
+            else if(k==L"--width")o.width=std::clamp(std::stoi(next()),64,7680);
+            else if(k==L"--height")o.height=std::clamp(std::stoi(next()),64,4320);
+            else if(k==L"--bench")o.bench=true;
+            else if(k==L"--check")o.check=true;
+            else if(k==L"--frames")o.frames=std::stoi(next());
+            else if(k==L"--warmup")o.warmup=std::stoi(next());
+            else if(k==L"--yaw")o.yaw=std::stof(next());
+            else if(k==L"--pitch")o.pitch=std::stof(next());
+            else if(k==L"--lift")o.height0=std::stof(next());
+            else if(k==L"--view")o.view=std::clamp(std::stoi(next()),0,2);
+            else if(k==L"--row")o.row=std::stof(next());
+            else if(k==L"--turn")o.turn=std::stof(next());
+            else if(k==L"--fine"){o.fine=std::stoi(next());if(o.fine!=0&&o.fine!=6&&o.fine!=8&&o.fine!=10)throw std::runtime_error("--fine takes 0, 6, 8 or 10");}
+            else if(k==L"--no-boat")o.boat=false;
+            else if(k==L"--range")o.range=std::stof(next());
+            else if(k==L"--path"){o.look.path=true;o.look.rr=false;}
+            else if(k==L"--fast"){o.look.path=false;o.look.dlss=0;o.look.rr=false;}
+            else if(k==L"--spp"){o.look.path=true;o.look.spp=std::clamp(std::stoi(next()),1,32);}
+            else if(k==L"--bounces"){o.look.path=true;o.look.bounces=std::clamp(std::stoi(next()),1,16);}
+            else if(k==L"--dlss")o.look.dlss=std::clamp(std::stoi(next()),0,4);
+            else if(k==L"--rr"){o.look.path=o.look.rr=true;if(!o.look.dlss)o.look.dlss=1;}
+            else if(k==L"--clarity")o.look.clarity=std::clamp(std::stof(next()),.4f,3.f);
+            else if(k==L"--report")o.report=next();
+            else if(k==L"--capture")o.shot=next();
+            else throw std::runtime_error("Unknown option");
+        }
+        LocalFree(a);
+        o.frames=std::max(1,o.frames);
+        App app(inst,o);
+        return app.run();
+    }catch(const std::exception& e){
+        if(o.bench||o.check){std::ofstream f(fs::path(o.report.empty()?L"Ocean-error.txt":o.report),std::ios::app);f<<"FAILED "<<e.what()<<"\n";}
+        else MessageBoxW(nullptr,wide(e.what()).c_str(),L"Ocean",MB_OK|MB_ICONERROR);
+        return 1;
+    }
+}

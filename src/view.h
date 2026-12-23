@@ -1,0 +1,52 @@
+#pragma once
+#include "sea.h"
+#include <string>
+#include <vector>
+
+struct SeaCamera { float eye[3]{},right[3]{},up[3]{},fwd[3]{}; float focus=1; };
+struct SeaQuality {
+    bool path=false;          // ReSTIR path tracing
+    int spp=1,bounces=4;
+    int dlss=0;               // 0 off, 1 quality, 2 balanced, 3 performance, 4 DLAA
+    bool rr=false;            // Ray Reconstruction, needs path tracing and DLSS
+    float clarity=1.f;        // how far you can see into the water
+    bool plain=false;         // tests only: no path sharing
+    bool raw=false;           // tests only: skip the noise filter
+};
+struct SeaStatus {int w=0,h=0;bool neural=false;std::string problem;};
+struct MeshModel;struct SeaModels;         // models that live on the graphics card
+struct SeaPose {bool on=false;float3 o{},ax{1,0,0},ay{0,1,0},az{0,0,1};};   // local to world
+struct SeaFrame {
+    int w=0,h=0;
+    SeaCamera cam,prev;
+    float time=0,storm=1,hour=0;   // hour: 0 gray day, 1 dusk, 2 night
+    bool reset=true;          // no usable history
+    unsigned index=0;
+    SeaQuality look;
+    float delta=1.f/60;       // seconds of water since the last picture
+    const SeaModels* models=nullptr;
+    SeaPose boat,boat0,land;  // boat0: in the last picture
+    SeaPose oar[2],oar0[2];
+    const Sea* zone=nullptr;  // fine water around the boat
+    float3 lamp{};            // where the light is, if there is land
+    int still=0;              // pictures since anything last moved
+};
+struct SeaLook {              // small height maps read back for the camera
+    int n=0; float texel=0,peak=0;
+    std::vector<float> level,top;
+    float height(float x,float z)const;       // smooth water level
+    float highest(float x,float z,float r)const;
+};
+struct SeaView { SeaLook look; SeaStatus status; void* impl=nullptr; };
+// Boat, lighthouse and rock. Any may be null.
+SeaModels* modelsCreate(const MeshModel* const model[3]);
+void modelsDestroy(SeaModels*) noexcept;
+std::size_t modelsBytes(const SeaModels*);
+void viewCreate(SeaView& v,int R);
+void viewSize(SeaView& v,int w,int h);
+void viewSurface(SeaView& v,const Sea& s,const Sea* zone=nullptr);
+SeaVolume viewVolume(const SeaView& v);        // what the fine zone is filled from
+// Colour goes to a device buffer of w*h RGBA8 pixels, top row first.
+const uchar4* viewDraw(SeaView& v,const Sea& s,const SeaFrame& f);
+std::size_t viewBytes(const SeaView& v);
+void viewDestroy(SeaView& v) noexcept;
