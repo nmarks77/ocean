@@ -2,6 +2,7 @@
 // Z, so one simulated tile continues to the horizon at no extra memory.
 #include "view.h"
 #include "mesh.h"
+#include "timing.h"
 #ifndef SEA_CPU
 #include <cuda_fp16.h>
 #include "dlss.h"
@@ -41,6 +42,7 @@ DEV int wrap(int i,int n){i%=n;return i<0?i+n:i;}
 struct Field {
     int vr,nx,ny,nz,plane,mips;
     int offset[MaxMips],size[MaxMips];
+    int tall;                           // rows that can hold water, the rest is air
     float texel,peak;
     const float *level,*top;
     const float4* ripples;
@@ -58,13 +60,20 @@ struct Field {
 #else
     cudaTextureObject_t fine;
 #endif
+    SeaFloor floor;                     // where the fine water ends below
 };
-// How much of the picture here comes from the fine zone.
-DEV float fineness(const Field& f,float3 p){
+// How much of the picture here comes from the fine zone, seen from above.
+DEV float across(const Field& f,float3 p){
     if(!f.near)return 0.f;
     float x=p.x-f.mid.x,z=p.z-f.mid.z;
     x-=SeaL*rintf(x*(1.f/SeaL));z-=SeaL*rintf(z*(1.f/SeaL));
     return ramp(1.2f,3.4f,.5f*ZoneL-fmaxf(fabsf(x),fabsf(z)));
+}
+// And with its floor. Deeper water is drawn from the sea.
+DEV float fineness(const Field& f,float3 p){
+    const float b=across(f,p);
+    if(b<=0.f||!f.floor.map||p.y>=f.floor.high)return b;
+    return b*ramp(1.6f,3.6f,(p.y-floorAt(f.floor,p.x,p.z))*FloorSteep);
 }
 // x = water fraction, y = foam fraction times water fraction
 DEV float2 seaWater(const Field& f,float3 p){
@@ -168,24 +177,24 @@ DEV float2 five(float2 a,float2 b,float2 c,float2 d,float2 e){
 }
 DEV float2 unpack(unsigned a){return make_float2((a&65535u)*(1.f/1024.f),(a>>16)*(1.f/512.f));}
 __global__ void blurX(Field f,const unsigned* mass,float2* out){
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=f.plane*f.nz)return;
-    int x=i%f.nx,r=i-x;
+    int j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(j>=f.nx*f.tall*f.nz)return;
+    int x=j%f.nx,i=j+j/(f.nx*f.tall)*f.nx*(f.ny-f.tall),r=i-x;
     out[i]=five(unpack(mass[r+wrap(x-2,f.nx)]),unpack(mass[r+wrap(x-1,f.nx)]),unpack(mass[i]),
                 unpack(mass[r+wrap(x+1,f.nx)]),unpack(mass[r+wrap(x+2,f.nx)]));
 }
 __global__ void blurY(Field f,const float2* in,float2* out){
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=f.plane*f.nz)return;
-    int y=i/f.nx%f.ny,r=i-y*f.nx;
+    int j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(j>=f.nx*f.tall*f.nz)return;
+    int y=j/f.nx%f.tall,i=j+j/(f.nx*f.tall)*f.nx*(f.ny-f.tall),r=i-y*f.nx;
     // Mirror the floor so that the deepest layer stays full.
-    auto at=[&](int q){q=q<0?-1-q:q;return q>=f.ny?make_float2(0.f,0.f):in[r+q*f.nx];};
+    auto at=[&](int q){q=q<0?-1-q:q;return q>=f.tall?make_float2(0.f,0.f):in[r+q*f.nx];};
     out[i]=five(at(y-2),at(y-1),in[i],at(y+1),at(y+2));
 }
 __global__ void blurZ(Field f,const float2* in,ushort2* out){
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=f.plane*f.nz)return;
-    int z=i/f.plane,r=i-z*f.plane;
+    int j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(j>=f.nx*f.tall*f.nz)return;
+    int z=j/(f.nx*f.tall),i=j+z*f.nx*(f.ny-f.tall),r=i-z*f.plane;
     float2 a=five(in[r+wrap(z-2,f.nz)*f.plane],in[r+wrap(z-1,f.nz)*f.plane],in[i],
                   in[r+wrap(z+1,f.nz)*f.plane],in[r+wrap(z+2,f.nz)*f.plane]);
     out[i]=make_ushort2(__float2uint_rn(__saturatef(a.x*.5f)*65535.f),__float2uint_rn(__saturatef(a.y)*65535.f));
@@ -220,12 +229,19 @@ __global__ void closeHull(Field f,Hull h,int n,ushort2* volume){
     }
     volume[wrap(X,f.nx)+f.nx*Y+f.plane*wrap(Z,f.nz)]=make_ushort2(__float2uint_rn(sum),__float2uint_rn(foam*.6f));
 }
-__global__ void columns(Field f,const ushort2* volume,float* level,float* top){
+__global__ void columns(Field f,const ushort2* volume,float* level,float* top,bool fine){
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=f.nx*f.nz)return;
     int x=i%f.nx,z=i/f.nx;
     float sum=0.f,high=0.f;
-    for(int y=0;y<f.ny;y++){
+    int y=0;
+    if(fine&&f.floor.map){
+        // The zone holds nothing below its floor, but there is water all the same.
+        float dx=(x+.5f)/f.vr-f.mid.x,dz=(z+.5f)/f.vr-f.mid.z;
+        dx-=ZoneL*rintf(dx/ZoneL);dz-=ZoneL*rintf(dz/ZoneL);
+        y=max(0,int((floorAt(f.floor,f.mid.x+dx,f.mid.z+dz)+1.1f)*f.vr));sum=y;
+    }
+    for(;y<f.tall;y++){
         float a=volume[x+f.nx*y+f.plane*z].x*(2.f/65535.f);
         sum+=fminf(a,1.f);
         if(a>Iso*.9f)high=y+1.6f;
@@ -238,7 +254,7 @@ __global__ void raiseMaps(Field f,const float* fineLevel,const float* fineTop,fl
     if(i>=f.nx*f.nz)return;
     int x=i%f.nx,z=i/f.nx;
     float3 p=make_float3((x+.5f)*f.texel,0.f,(z+.5f)*f.texel);
-    float b=fineness(f,p);
+    float b=across(f,p);
     if(b<=0.f)return;
     const int n=int(ceilf(f.texel*f.nvr));
     int X=int(floorf(x*f.texel*f.nvr)),Z=int(floorf(z*f.texel*f.nvr));
@@ -269,10 +285,12 @@ __global__ void mipMean(Field f,float* a,int m){
     a[f.offset[m]+i]=.25f*(q[2*x+s*2*z]+q[2*x+1+s*2*z]+q[2*x+s*(2*z+1)]+q[2*x+1+s*(2*z+1)]);
 }
 
+DEV unsigned hashi(unsigned x){x^=x>>16;x*=0x7feb352du;x^=x>>15;x*=0x846ca68bu;return x^(x>>16);}
 struct Mood {                 // everything that changes between day and night
     float3 top,low,cloud,lamp;
     float cloudy,fog,grain,drops,swing;
 };
+#include "clouds.cuh"
 struct Shot {
     int w,h;
     float3 eye,right,up,fwd,eye0,right0,up0,fwd0;
@@ -285,10 +303,11 @@ struct Shot {
     float clear;                  // how far light travels in the water, 1 is the default
     float jx0,jy0,delta;          // previous jitter, solver seconds since the last picture
     int still,spp,bounces;
+    int friends;                  // neighbouring pixels whose light paths are tried as well
     bool plain;                   // tests only: no path sharing
     float sharp;
+    Air air;                      // clouds and sea fog
 };
-DEV unsigned hashi(unsigned x){x^=x>>16;x*=0x7feb352du;x^=x>>15;x*=0x846ca68bu;return x^(x>>16);}
 DEV float hash2(int x,int y){return float(hashi(unsigned(x)*73856093u^unsigned(y)*19349663u)>>8)*(1.f/16777216.f);}
 DEV float noise(float x,float y){
     int i=int(floorf(x)),j=int(floorf(y));
@@ -303,10 +322,20 @@ DEV float fbm(float x,float y,int octaves){
     }
     return s/n;
 }
-DEV float3 ambient(const Shot& s){return mix(s.m.low,s.m.top,.62f);}
+DEV float3 ambient(const Shot& s){return s.air.clouds?domeMean(s.air):mix(s.m.low,s.m.top,.62f);}
+// What far things fade into.
+DEV float3 haze(const Shot& s,float3 d){
+    return s.air.clouds?hazeAt(s.air,d):s.m.low;
+}
+// Share of light that crosses the air over a distance.
+DEV float airClear(const Shot& s,float y,float up,float t){
+    const float a=expf(-t/s.m.fog);
+    return s.air.mist>0.f?a*mistClear(s.air,y,up,t):a;
+}
 // Where a light would sit behind the overcast. Barely visible by day.
 DEV float3 veiled(){return make_float3(-.8593f,.2350f,.4543f);}
 DEV float3 sky(const Shot& s,float3 d,int octaves){
+    if(s.air.clouds)return domeAt(s.air,d);
     float y=fmaxf(d.y,0.f);
     float3 c=mix(s.m.low,s.m.top,ramp(-.04f,.50f,y));
     if(s.m.cloudy>0.f){
@@ -320,8 +349,26 @@ DEV float3 sky(const Shot& s,float3 d,int octaves){
     float g=__saturatef(dot3(d,veiled()));
     return c*(1.f+.07f*powf(g,3.f));
 }
+// The sky as seen from the water, through any fog above it.
+DEV float3 misted(const Shot& s,float3 d,float3 c){return s.air.mist>0.f?mix(haze(s,d),c,mistClear(s.air,SeaDepth,fmaxf(.004f,d.y),4000.f)):c;}
 DEV float3 softSky(const Shot& s,float3 d){
-    return mix(s.m.low,s.m.top,ramp(-.04f,.50f,fmaxf(d.y,0.f)))+s.m.cloud*(.10f*s.m.cloudy*__saturatef(d.y*2.f));
+    return misted(s,d,s.air.clouds?softDomeAt(s.air,d):mix(s.m.low,s.m.top,ramp(-.04f,.50f,fmaxf(d.y,0.f)))+s.m.cloud*(.10f*s.m.cloudy*__saturatef(d.y*2.f)));
+}
+// Fog in front of the first thing a pixel shows, with its banks and gaps.
+DEV float3 throughMist(const Shot& s,float3 d,float t,float3 c,unsigned seed){
+    if(s.air.mist<=0.f)return c;
+    // Nothing left above the layer.
+    const float top=SeaDepth+mistHigh(s.air)*5.f;
+    if(d.y>1e-4f)t=fminf(t,fmaxf(0.f,(top-s.eye.y)/d.y));
+    t=fminf(t,2600.f);
+    const int steps=26;
+    const float jitter=float(hashi(seed)>>8)*(1.f/16777216.f);
+    float depth=0.f,from=0.f;
+    for(int i=0;i<steps;i++){
+        const float q=(i+1.f)/steps,to=t*q*q*q*.55f+t*q*q*.45f,at=mixf(from,to,jitter);
+        depth+=mistAt(s.air,s.eye+d*at)*(to-from);from=to;
+    }
+    return mix(haze(s,d),c,expf(-depth));
 }
 // Fogged glow of the lamp. Angles are measured from its centre.
 DEV float3 lampGlow(const Shot& s,float3 d,float t,bool direct=true){
@@ -350,7 +397,15 @@ DEV float3 lampGlow(const Shot& s,float3 d,float t,bool direct=true){
         if(v<0.f||v>t)continue;
         float3 gap=to+b*u-d*v;
         float w=2.2f+u*.045f;
-        beam+=expf(-dot3(gap,gap)/(w*w))*expf(-u/260.f)/(w*.45f)*sqrtf(q)/fmaxf(.30f,q);
+        float one=expf(-dot3(gap,gap)/(w*w))*expf(-u/260.f)/(w*.45f)*sqrtf(q)/fmaxf(.30f,q);
+        // Fog is what makes a beam visible. It shows its banks.
+        if(s.air.mist>0.f)one*=1.f+(3.f*fminf(1.f,s.air.mist)+3600.f*mistAt(s.air,s.eye+d*v))*mistClear(s.air,s.eye.y,d.y,v);
+        beam+=one;
+    }
+    if(s.air.mist>0.f){
+        const float through=mistClear(s.air,s.eye.y,l.y,dist);
+        core*=.25f+.75f*through;
+        halo=halo*(1.f+1.2f*s.air.mist)+.050f*s.air.mist*expf(-r/.16f);
     }
     return s.m.lamp*(core+(halo+bar)*seen+.030f*beam);
 }
@@ -406,7 +461,8 @@ DEV float3 rayOf(const Shot& s,float px,float py){
 #include "surface.cuh"
 #include "scene.cuh"
 #include "shade.cuh"
-__global__ void findFirst(Field f,Shot s,Scene c,Hit* hits){
+template<class S>
+__global__ void findFirst(Field f,Shot s,S c,Hit* hits){
     int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
     if(px>=s.w||py>=s.h)return;
     float3 d=rayOf(s,px+.5f+s.jx,py+.5f+s.jy);
@@ -416,7 +472,8 @@ __global__ void findFirst(Field f,Shot s,Scene c,Hit* hits){
     if(!h.id)h.t=t;                              // negative: open sky
     hits[px+py*s.w]=h;
 }
-__global__ void traceSea(Field f,Shot s,Scene scene,const Hit* hits,float4* out){
+template<class S>
+__global__ void traceSea(Field f,Shot s,S scene,const Hit* hits,float4* out){
     int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
     if(px>=s.w||py>=s.h)return;
     int id=px+py*s.w;
@@ -429,10 +486,19 @@ __global__ void traceSea(Field f,Shot s,Scene scene,const Hit* hits,float4* out)
         float3 p=s.eye+d*t;
         unsigned seed=hashi(id*7u+s.index*971u);
         c=h.id?shadeSolid(s,skinSolid(f,s,scene,h,p,d,t/s.focus,true),d):shadeWater(f,s,scene,p,d,t,seed);
-        c=mix(s.m.low,c,expf(-t/s.m.fog));
+        c=mix(haze(s,d),c,expf(-t/s.m.fog));
     }
-    c=c+lampGlow(s,d,t);
+    if(s.air.mist<=0.f)c=c+lampGlow(s,d,t);          // or later, with the fog
     out[id]=make_float4(c.x,c.y,c.z,t);
+}
+// The fog in front, and the lamp shining through it. Only runs when there is fog.
+__global__ void addMist(Shot s,float4* image){
+    int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
+    if(px>=s.w||py>=s.h)return;
+    const int id=px+py*s.w;
+    const float4 v=image[id];
+    const float3 d=rayOf(s,px+.5f+s.jx,py+.5f+s.jy),c=throughMist(s,d,v.w,make_float3(v.x,v.y,v.z),hashi(id*13u+s.index*7919u))+lampGlow(s,d,v.w);
+    image[id]=make_float4(c.x,c.y,c.z,v.w);
 }
 DEV float3 rgb(float4 a){return make_float3(a.x,a.y,a.z);}
 DEV float3 tone(float3 c){return make_float3(c.x/(1.f+c.x),c.y/(1.f+c.y),c.z/(1.f+c.z));}
@@ -462,7 +528,7 @@ __global__ void splatSpray(Shot s,float3 mid,const float4* pos,const float4* vel
         if(z<.6f||z>230.f)continue;
         float q=s.focus/z,x=.5f*s.w+dot3(a,s.right)*q,y=.5f*s.h-dot3(a,s.up)*q,r=size*q;
         if(x<-6||y<-6||x>s.w+6||y>s.h+6)continue;
-        float dist=sqrtf(dot3(a,a)),alpha=fade*(close?.15f:1.f)*expf(-dist/s.m.fog)*__saturatef((z-.6f)*.7f);
+        float dist=sqrtf(dot3(a,a)),alpha=fade*(close?.15f:1.f)*airClear(s,s.eye.y,a.y/dist,dist)*__saturatef((z-.6f)*.7f);
         const float thin=close?.6f:.8f;
         if(r<thin){alpha*=fminf(1.f,1.7f*r*r/(thin*thin));r=thin;}
         else if(r>5.f){alpha*=5.f/r;r=5.f;}
@@ -674,6 +740,8 @@ struct State {
     int w=0,h=0;
     size_t fixed=0,screen=0;
     bool built=false;
+    int tall=0,ztall=0;                          // rows of each volume that were filled last
+    float* ground[2]={};int standing=0;bool moved=false;SeaFloor next{};   // floor of the fine water, now and next
     unsigned* mass=nullptr;
     float2 *a=nullptr,*b=nullptr;
     ushort2* volume=nullptr;
@@ -684,10 +752,18 @@ struct State {
     cudaArray_t zarray=nullptr;cudaTextureObject_t ztexture=0;
 #endif
     float2* waves=nullptr;float4* ripples=nullptr;
+    float4 *dome=nullptr,*soft=nullptr;               // the sky map of the clouds
+    unsigned char *shape=nullptr,*detail=nullptr;     // noise they are carved from
+    Noise3 shapes{},details{};
+#ifndef SEA_CPU
+    cudaArray_t shapeArray=nullptr,detailArray=nullptr;
+#endif
+    bool painted=false;float mist=0.f;
     float4 *image=nullptr,*history=nullptr,*resolved=nullptr;
     unsigned* spray=nullptr;
     uchar4* pixels=nullptr;
     Reservoirs paths{};
+    Errands errands{};Crowd crowd{};
     Hit* hits=nullptr;
     float2 jitter=make_float2(0.f,0.f);
     int lastW=0,lastH=0;
@@ -701,7 +777,9 @@ struct State {
     cudaTextureObject_t texture=0;
 #endif
     void freeScreen(){
-        void* all[]={image,history,resolved,spray,pixels,paths.info,paths.past,paths.value,paths.pastValue,paths.sum,hits};paths={};hits=nullptr;for(void* p:all)if(p)cudaFree(p);
+        void* all[]={image,history,resolved,spray,pixels,paths.info,paths.past,paths.value,paths.pastValue,paths.sum,hits,errands.seed,errands.other,errands.light,errands.ground,crowd.at,crowd.way,crowd.left,crowd.sum,crowd.up,crowd.hit,crowd.count};for(void* p:all)if(p)cudaFree(p);
+        for(void* p:crowd.line)if(p)cudaFree(p);
+        paths={};errands={};crowd={};hits=nullptr;
         image=history=resolved=nullptr;spray=nullptr;pixels=nullptr;w=h=0;screen=0;
     }
     ~State(){
@@ -709,10 +787,14 @@ struct State {
 #ifndef SEA_CPU
         neuralDestroy(neural);
 #endif
-        void* all[]={mass,a,b,volume,level,top,raw,waves,ripples,zmass,za,zb,zvolume,zlevel,ztop};for(void* p:all)if(p)cudaFree(p);
+        void* all[]={mass,a,b,volume,level,top,raw,waves,ripples,zmass,za,zb,zvolume,zlevel,ztop,ground[0],ground[1],dome,soft,shape,detail};for(void* p:all)if(p)cudaFree(p);
 #ifndef SEA_CPU
         if(texture)cudaDestroyTextureObject(texture);
         if(ztexture)cudaDestroyTextureObject(ztexture);
+        if(shapes)cudaDestroyTextureObject(shapes);
+        if(details)cudaDestroyTextureObject(details);
+        if(shapeArray)cudaFreeArray(shapeArray);
+        if(detailArray)cudaFreeArray(detailArray);
         if(zarray)cudaFreeArray(zarray);
         if(array)cudaFreeArray(array);
 #endif
@@ -724,7 +806,7 @@ template<class T> void alloc(size_t& total,T*& p,size_t n,const char* label){
 float3 vec(const float* a){return make_float3(a[0],a[1],a[2]);}
 }
 
-struct SeaModels {SceneMesh m[SceneMeshes]{};std::vector<void*> all;size_t bytes=0;};
+struct SeaModels {SceneMesh m[SceneMeshes]{};float4 ball[SceneMeshes]{};std::vector<void*> all;size_t bytes=0;};
 void viewCreate(SeaView& v,int R){
     viewDestroy(v);
     State* s=new State;v.impl=s;
@@ -763,6 +845,14 @@ SeaModels* modelsCreate(const MeshModel* const given[3]){
         for(int i=0;i<SceneMeshes;i++){
             if(!model[i])continue;
             const MeshModel& a=*model[i];SceneMesh& m=k->m[i];
+            // A sphere around it, for rays that pass by.
+            const MeshNode& q=a.nodes[0];
+            float3 c=make_float3(.5f*(q.lo[0]+q.hi[0]),.5f*(q.lo[1]+q.hi[1]),.5f*(q.lo[2]+q.hi[2]));float far=0.f;
+            for(const MeshTri& t:a.tris)for(int j=0;j<3;j++){
+                const float3 e=j==0?make_float3(0,0,0):j==1?t.e1:t.e2;
+                const float x=t.a.x+e.x-c.x,y=t.a.y+e.y-c.y,z=t.a.z+e.z-c.z;far=std::fmax(far,x*x+y*y+z*z);
+            }
+            k->ball[i]=make_float4(c.x,c.y,c.z,std::sqrt(far)*1.001f+.01f);
             if(a.images.size()>size_t(MeshImages))throw std::runtime_error("A model uses more than four texture sets.");
             auto send=[&](auto*& to,const auto& from,const char* what){
                 using T=std::remove_const_t<std::remove_pointer_t<std::decay_t<decltype(to)>>>;
@@ -803,29 +893,40 @@ void viewSize(SeaView& v,int w,int h){
     s->w=w;s->h=h;
 }
 #ifndef SEA_CPU
-static void sendVolume(cudaArray_t to,const Field& f,ushort2* from){
+static void sendVolume(cudaArray_t to,const Field& f,ushort2* from,int rows){
     cudaMemcpy3DParms c{};
     c.srcPtr=make_cudaPitchedPtr(from,f.nx*sizeof(ushort2),f.nx,f.ny);c.dstArray=to;
-    c.extent=make_cudaExtent(f.nx,f.ny,f.nz);c.kind=cudaMemcpyDeviceToDevice;
+    c.extent=make_cudaExtent(f.nx,rows,f.nz);c.kind=cudaMemcpyDeviceToDevice;
     check(cudaMemcpy3DAsync(&c),"copy water texture");
 }
 #endif
-static void buildVolume(const Field& f,const Sea& sea,unsigned* mass,float2* a,float2* b,ushort2* volume){
-    const int cells=f.plane*f.nz;
-    check(cudaMemsetAsync(mass,0,sizeof(unsigned)*size_t(cells)),"clear mass");
+// Returns how many rows changed.
+static int buildVolume(Field& f,int& before,float peak,const Sea& sea,unsigned* mass,float2* a,float2* b,ushort2* volume){
+    // Air above the waves needs no work, apart from wiping what was there before.
+    f.tall=peak>0.f?std::min(f.ny,int(std::ceil((peak+2.f)*f.vr))+2):f.ny;
+    const int rows=std::max(f.tall,before);
+    if(rows>f.tall)check(cudaMemset2DAsync(volume+size_t(f.nx)*f.tall,size_t(f.plane)*sizeof(ushort2),0,size_t(f.nx)*(rows-f.tall)*sizeof(ushort2),f.nz),"clear the air");
+    before=f.tall;
+    const int cells=f.nx*f.tall*f.nz;
+    check(cudaMemsetAsync(mass,0,sizeof(unsigned)*size_t(f.plane)*f.nz),"clear mass");
     const float ratio=float(f.vr)/sea.R;
     depositSea<<<blocks(sea.count),NT>>>(f,sea.pos,sea.count,mass,1024.f*ratio*ratio*ratio);
     blurX<<<blocks(cells),NT>>>(f,mass,a);
     blurY<<<blocks(cells),NT>>>(f,a,b);
     blurZ<<<blocks(cells),NT>>>(f,b,volume);
     if(sea.hull.on){int n=int(std::ceil(2.f*sea.hull.radius*f.vr))+2;closeHull<<<blocks(n*n*n),NT>>>(f,sea.hull,n,volume);}
+    return rows;
 }
 SeaVolume viewVolume(const SeaView& v){
-    auto* s=static_cast<const State*>(v.impl);SeaVolume o;
-    if(s&&s->built){o.data=s->volume;o.vr=s->f.vr;o.nx=s->f.nx;o.ny=s->f.ny;o.nz=s->f.nz;}
+    auto* s=static_cast<State*>(v.impl);SeaVolume o;
+    if(s&&s->built){o.data=s->volume;o.vr=s->f.vr;o.nx=s->f.nx;o.ny=s->f.ny;o.nz=s->f.nz;o.peak=s->f.peak;
+        // The step that asks for this is the first to use the new floor.
+        if(s->moved){s->standing=1-s->standing;s->moved=false;}
+        if(v.tuned&&s->next.map)o.floor=s->next;
+    }
     return o;
 }
-static void buildZone(State* s,const Sea& zone){
+static void buildZone(State* s,const Sea& zone,float peak){
     Field& f=s->f;Field& q=s->zf;
     const int vr=std::max(2,zone.R*3/4);
     if(q.vr!=vr){
@@ -847,32 +948,40 @@ static void buildZone(State* s,const Sea& zone){
         td.filterMode=cudaFilterModeLinear;td.readMode=cudaReadModeNormalizedFloat;td.normalizedCoords=1;
         check(cudaCreateTextureObject(&s->ztexture,&rd,&td,nullptr),"fine water sampler");
 #endif
-        q.nx=q.nz=n;q.ny=h;q.plane=n*h;q.texel=1.f/vr;q.vr=vr;
+        s->ztall=0;q.nx=q.nz=n;q.ny=h;q.plane=n*h;q.texel=1.f/vr;q.vr=vr;
     }
-    buildVolume(q,zone,s->zmass,s->za,s->zb,s->zvolume);
+    q.mid=zone.centre;q.floor=f.floor;
+    const int rows=buildVolume(q,s->ztall,peak,zone,s->zmass,s->za,s->zb,s->zvolume);(void)rows;
 #ifdef SEA_CPU
     f.fine=s->zvolume;
 #else
-    sendVolume(s->zarray,q,s->zvolume);f.fine=s->ztexture;
+    sendVolume(s->zarray,q,s->zvolume,rows);f.fine=s->ztexture;
 #endif
-    columns<<<blocks(q.nx*q.nz),NT>>>(q,s->zvolume,s->zlevel,s->ztop);
+    columns<<<blocks(q.nx*q.nz),NT>>>(q,s->zvolume,s->zlevel,s->ztop,true);
     f.near=1;f.nvr=q.vr;f.nn=q.nx;f.nh=q.ny;f.mid=zone.centre;
 }
 void viewSurface(SeaView& v,const Sea& sea,const Sea* zone){
     auto* s=static_cast<State*>(v.impl);
     Field& f=s->f;
-    buildVolume(f,sea,s->mass,s->a,s->b,s->volume);s->built=true;
+    stages.start();
+    // The highest water of the last picture, unless this sea is brand new.
+    const float peak=v.tuned&&sea.frame>1&&s->built?f.peak:0.f;
+    f.floor=SeaFloor{};
+    if(v.tuned&&zone&&zone->floor.map)f.floor=zone->floor;
+    const int rows=buildVolume(f,s->tall,peak,sea,s->mass,s->a,s->b,s->volume);(void)rows;s->built=true;
 #ifndef SEA_CPU
-    sendVolume(s->array,f,s->volume);
+    sendVolume(s->array,f,s->volume,rows);
 #endif
-    columns<<<blocks(f.nx*f.nz),NT>>>(f,s->volume,s->level,s->raw);
+    columns<<<blocks(f.nx*f.nz),NT>>>(f,s->volume,s->level,s->raw,false);
+    stages.mark("sea   surface");
     f.near=0;
-    if(zone&&zone->impl&&zone->count>100&&zone->faces){buildZone(s,*zone);raiseMaps<<<blocks(f.nx*f.nz),NT>>>(f,s->zlevel,s->ztop,s->level,s->raw);}
+    if(zone&&zone->impl&&zone->count>100&&zone->faces){buildZone(s,*zone,peak);raiseMaps<<<blocks(f.nx*f.nz),NT>>>(f,s->zlevel,s->ztop,s->level,s->raw);}
     for(int m=0;m<f.mips;m++){
         int n=f.size[m]*f.size[m];
         mipMax<<<blocks(n),NT>>>(f,s->raw,s->top,m);
         if(m)mipMean<<<blocks(n),NT>>>(f,s->level,m);
     }
+    stages.mark("fine  surface and maps");
     check(cudaGetLastError(),"surface");
     // The 4-unit maps are small enough to hand to the camera every step.
     int m=f.vr==2?3:2,n=f.size[m];
@@ -880,8 +989,18 @@ void viewSurface(SeaView& v,const Sea& sea,const Sea* zone){
     l.n=n;l.texel=f.texel*(1<<m);l.level.resize(n*n);l.top.resize(n*n);
     check(cudaMemcpy(l.level.data(),s->level+f.offset[m],sizeof(float)*n*n,cudaMemcpyDeviceToHost),"read levels");
     check(cudaMemcpy(l.top.data(),s->top+f.offset[m],sizeof(float)*n*n,cudaMemcpyDeviceToHost),"read crests");
-    float peak=0.f;for(float a:l.top)peak=peak>a?peak:a;
-    f.peak=l.peak=peak+.01f;
+    float highest=0.f;for(float a:l.top)highest=highest>a?highest:a;
+    f.peak=l.peak=highest+.01f;
+    if(v.tuned){
+        // How deep the fine water has to reach in the next step.
+        constexpr float Deep=5.f;
+        if(!s->ground[0])for(float*& p:s->ground)alloc(s->fixed,p,n*n,"fine water floor");
+        std::vector<float> g(n*n);float high=1.f;
+        for(int i=0;i<n*n;i++){g[i]=std::fmax(1.f,l.level[i]-Deep);high=std::fmax(high,g[i]);}
+        check(cudaMemcpy(s->ground[1-s->standing],g.data(),sizeof(float)*n*n,cudaMemcpyHostToDevice),"fine water floor");
+        s->next=SeaFloor{};s->next.map=s->ground[1-s->standing];s->next.n=n;s->next.texel=l.texel;s->next.high=high+3.7f/FloorSteep;
+        s->moved=true;
+    }
 }
 float SeaLook::height(float x,float z)const{
     if(!n)return SeaDepth;
@@ -896,6 +1015,47 @@ float SeaLook::highest(float x,float z,float r)const{
         for(int i=int(std::floor((x-r)/texel));i<=int(std::floor((x+r)/texel));i++){
             int p=i%n,q=j%n;a=std::fmax(a,top[(p<0?p+n:p)+n*(q<0?q+n:q)]);
         }
+    return a;
+}
+#include "weather.h"
+#ifndef SEA_CPU
+static void noiseTexture(cudaArray_t& array,cudaTextureObject_t& texture,unsigned char* from,int n){
+    cudaChannelFormatDesc format=cudaCreateChannelDesc<unsigned char>();
+    check(cudaMalloc3DArray(&array,&format,make_cudaExtent(n,n,n)),"cloud noise");
+    cudaMemcpy3DParms c{};c.srcPtr=make_cudaPitchedPtr(from,n,n,n);c.dstArray=array;c.extent=make_cudaExtent(n,n,n);c.kind=cudaMemcpyDeviceToDevice;
+    check(cudaMemcpy3D(&c),"copy cloud noise");
+    cudaResourceDesc rd{};rd.resType=cudaResourceTypeArray;rd.res.array.array=array;
+    cudaTextureDesc td{};td.addressMode[0]=td.addressMode[1]=td.addressMode[2]=cudaAddressModeWrap;
+    td.filterMode=cudaFilterModeLinear;td.readMode=cudaReadModeNormalizedFloat;td.normalizedCoords=1;
+    check(cudaCreateTextureObject(&texture,&rd,&td,nullptr),"cloud noise sampler");
+}
+#endif
+// Clouds and fog for this picture. Nothing is made before the first use.
+static Air airFor(State& s,const SeaFrame& r){
+    // Fog rolls in and thins out over a second or two.
+    const float goal=float(r.look.mist);
+    s.mist=r.reset||r.delta<=0.f?goal:goal>s.mist?std::fmin(goal,s.mist+.02f):std::fmax(goal,s.mist-.02f);
+    if(!r.look.clouds&&s.mist<=0.f){s.painted=false;return Air{};}
+    const dim3 b(8,8,1);
+    if(!s.shape){
+        alloc(s.fixed,s.shape,size_t(ShapeN)*ShapeN*ShapeN,"cloud noise");alloc(s.fixed,s.detail,size_t(DetailN)*DetailN*DetailN,"cloud noise");
+        growShape<<<dim3(ShapeN/8,ShapeN/8,ShapeN),b>>>(s.shape);growDetail<<<dim3(DetailN/8,DetailN/8,DetailN),b>>>(s.detail);
+#ifdef SEA_CPU
+        s.shapes=s.shape;s.details=s.detail;
+#else
+        noiseTexture(s.shapeArray,s.shapes,s.shape,ShapeN);noiseTexture(s.detailArray,s.details,s.detail,DetailN);
+#endif
+    }
+    Air a=weather(r.hour,r.storm,r.time);
+    a.shape=s.shapes;a.detail=s.details;a.mist=s.mist;a.clouds=r.look.clouds;
+    if(!a.clouds){s.painted=false;return a;}
+    if(!s.dome){alloc(s.fixed,s.dome,size_t(DomeW)*DomeH,"sky map");alloc(s.fixed,s.soft,SoftW*SoftH+1+SoftW,"blurred sky map");}
+    a.dome=s.dome;a.soft=s.soft;
+    if(!s.painted)paintDome<<<dim3((DomeW+7)/8,(DomeH+7)/8),b>>>(a,s.dome,0,1,0.f,r.index);
+    else paintDome<<<dim3((DomeW/4+7)/8,(DomeH/4+7)/8),b>>>(a,s.dome,int(r.index&15u),16,.5f,r.index);
+    s.painted=true;
+    softenDome<<<dim3(SoftW/8,(SoftH+7)/8),b>>>(s.dome,s.soft);
+    sumDome<<<1,SoftW+1>>>(s.soft);
     return a;
 }
 static Mood moodAt(float hour){
@@ -948,11 +1108,15 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
     c.eye=vec(r.cam.eye);c.right=vec(r.cam.right);c.up=vec(r.cam.up);c.fwd=vec(r.cam.fwd);c.focus=r.cam.focus*scale;
     c.eye0=vec(r.prev.eye);c.right0=vec(r.prev.right);c.up0=vec(r.prev.up);c.fwd0=vec(r.prev.fwd);c.focus0=r.prev.focus*scale;
     c.clear=set.clarity;c.delta=r.delta*TimeScale;c.still=neural?0:r.still;
-    c.spp=set.path?set.spp:0;c.plain=set.plain;c.bounces=set.bounces;
+    c.spp=set.path?set.spp:0;c.plain=set.plain;c.bounces=set.bounces;c.friends=set.friends?set.friends:2;
     auto halton=[](unsigned i,unsigned b){float f=1,q=0;for(;i;i/=b){f/=b;q+=f*(i%b);}return q;};
     c.jx=halton(r.index%phases+1,2)-.5f;c.jy=halton(r.index%phases+1,3)-.5f;
     c.jx0=s->jitter.x;c.jy0=s->jitter.y;s->jitter=make_float2(c.jx,c.jy);
     c.m=moodAt(r.hour);
+    stages.start();
+    c.air=airFor(*s,r);
+    if(c.air.clouds){c.m.low=c.air.low;c.m.top=make_float3(.5f*(c.air.low.x+c.air.high.x),.5f*(c.air.low.y+c.air.high.y),.5f*(c.air.low.z+c.air.high.z));}
+    stages.mark("draw  clouds");
     // The lighthouse keeps its distance, like a real one you have yet to reach.
     c.lampAt=c.eye+make_float3(-262.f*.96f,0.f,-262.f*.28f);c.lampAt.y=SeaDepth+76.f;
     if(r.models&&r.land.on)c.lampAt=r.lamp;
@@ -987,7 +1151,19 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
         auto close=[](float mid,float at){return mid+SeaL*std::rint((at-mid)/SeaL);};
         s->f.real=make_float3(close(s->f.mid.x,r.boat.o.x),0.f,close(s->f.mid.z,r.boat.o.z));
     }
-    findFirst<<<g,b>>>(s->f,c,scene,s->hits);
+    QuickScene quick{};
+    if(v.tuned){
+        static_cast<Scene&>(quick)=scene;
+        if(r.models){
+        auto place=[&](int i){const SceneMesh& m=scene.m[i];const float4 a=r.models->ball[i];return make_float4(m.o.x+m.ax.x*a.x+m.ay.x*a.y+m.az.x*a.z,m.o.y+m.ax.y*a.x+m.ay.y*a.y+m.az.y*a.z,m.o.z+m.ax.z*a.x+m.ay.z*a.y+m.az.z*a.z,m.on?a.w:0.f);};
+        auto both=[&](float4 a,int i){const float4 b=quick.ball[i];if(b.w>0.f)a.w=std::fmax(a.w,std::sqrt((a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)+(a.z-b.z)*(a.z-b.z))+b.w);return a;};
+        for(int i=0;i<SceneMeshes;i++)quick.ball[i]=place(i);
+        quick.group[0]=both(both(quick.ball[0],3),4);quick.group[1]=both(quick.ball[1],2);
+        }
+    }
+    stages.mark("draw  ripples");
+    if(v.tuned)findFirst<<<g,b>>>(s->f,c,quick,s->hits);else findFirst<<<g,b>>>(s->f,c,scene,s->hits);
+    stages.mark("draw  first hits");
     Flow flow{sea.faces,sea.row,sea.plane,sea.cells,sea.cell};
     if(s->f.near&&r.zone){flow.fine=r.zone->faces;flow.frow=r.zone->row;flow.fplane=r.zone->plane;flow.fcells=r.zone->cells;flow.fcell=r.zone->cell;}
     if(set.path){
@@ -1001,10 +1177,63 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
         }
         Shot p=c;p.reset|=!s->lastPath;
         q.hit=s->hits;
-        for(int k=0;k<p.spp;k++){
+        if(v.tuned){
+            auto& e=s->errands;
+            const size_t n=size_t(s->w)*s->h;
+            if(!e.seed){
+                alloc(s->screen,e.seed,2*n,"errands");alloc(s->screen,e.other,2*n,"errands");alloc(s->screen,e.light,2*n,"light of errands");
+                alloc(s->screen,e.ground,6*n,"first surfaces");
+                e.n=int(n);
+            }
+            auto& w=s->crowd;
+            if(!w.count){
+                for(auto* a:{&w.at,&w.way,&w.left,&w.sum,&w.up,&w.hit})alloc(s->screen,*a,2*n,"paths under way");
+                for(auto& a:w.line)alloc(s->screen,a,2*n,"queues of paths");
+                alloc(s->screen,w.count,2*Lines+1,"queue lengths");
+            }
+            auto empty=[&](int first,int count){for(int i:{first,first+int(Lines)})check(cudaMemsetAsync(w.count+i,0,count*sizeof(unsigned)),"queue lengths");};
+            const bool lamp=p.m.lamp.x>0.f;
+            const dim3 crew(1024);const int each=128;        // more would only wait outside
+            auto walk=[&]{
+                check(cudaMemsetAsync(w.count,0,(2*Lines+1)*sizeof(unsigned)),"queue lengths");
+                if(lamp)embark<true><<<crew,each>>>(s->f,p,quick,e,w);else embark<false><<<crew,each>>>(s->f,p,quick,e,w);
+                stages.mark("draw  set out");
+                for(int b=0;b<p.bounces;b++){
+                    if(b){
+                        empty(ToModels,OnWater);
+                        if(lamp){
+                            turnAt<true,false><<<crew,each>>>(s->f,p,quick,e,w);
+                            turnAt<true,true><<<crew,each>>>(s->f,p,quick,e,w);
+                        }else{
+                            turnAt<false,false><<<crew,each>>>(s->f,p,quick,e,w);
+                            turnAt<false,true><<<crew,each>>>(s->f,p,quick,e,w);
+                        }
+                        empty(OnWater,2);
+                        stages.mark("draw  turn at surfaces");
+                    }
+                    lookForModels<false><<<crew,each>>>(p,quick,e,w);
+                    stages.mark("draw  look for models");
+                    lookForWater<<<crew,each>>>(s->f,p,quick,e,w);
+                    lookBesideHull<<<crew,each>>>(s->f,p,quick,e,w);
+                    stages.mark("draw  look for water");
+                    lookForModels<true><<<crew,each>>>(p,quick,e,w);
+                    stages.mark("draw  look for models");
+                    wadeOn<<<crew,each>>>(s->f,p,e,w);
+                    stages.mark("draw  wade through water");
+                }
+            };
+            layGround<<<g,b>>>(s->f,p,scene,s->hits,e);
+            for(int k=0;k<p.spp;k++){
+                plan<false><<<g,b>>>(s->f,p,scene,flow,q,e,k);stages.mark("draw  choose paths");walk();
+                settle<false><<<g,b>>>(p,q,e,k);
+                plan<true><<<g,b>>>(s->f,p,scene,flow,q,e,k);stages.mark("draw  choose paths");walk();
+                settle<true><<<g,b>>>(p,q,e,k);
+            }
+        }else for(int k=0;k<p.spp;k++){
             resample<false><<<g,b>>>(s->f,p,scene,flow,q,k);
             resample<true><<<g,b>>>(s->f,p,scene,flow,q,k);
         }
+        stages.mark(v.tuned?"draw  share paths":"draw  light paths");
         developPath<<<g,b>>>(s->f,p,q,s->image);
         if(!(neural&&set.rr)&&c.still==0&&!set.raw){
             unpaint<<<g,b>>>(s->f,p,scene,s->hits,s->image,false);
@@ -1012,11 +1241,15 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
             calmNoise<<<g,b>>>(p,s->hits,s->resolved,q.past,s->image,2);
             unpaint<<<g,b>>>(s->f,p,scene,s->hits,s->image,true);
         }
-    }else traceSea<<<g,b>>>(s->f,c,scene,s->hits,s->image);
+    }else if(v.tuned)traceSea<<<g,b>>>(s->f,c,quick,s->hits,s->image);
+    else traceSea<<<g,b>>>(s->f,c,scene,s->hits,s->image);
+    stages.mark(set.path?"draw  develop":"draw  fast light");
+    if(c.air.mist>0.f){addMist<<<g,b>>>(c,s->image);stages.mark("draw  fog");}
     s->lastPath=set.path;
     check(cudaMemsetAsync(s->spray,0,sizeof(unsigned)*size_t(w)*h),"clear spray");
     splatSpray<<<blocks(sea.cap),NT>>>(c,make_float3(0,0,0),sea.foamPos,sea.foamVel,sea.cap,s->image,s->spray);
     if(s->f.near&&r.zone)splatSpray<<<blocks(r.zone->cap),NT>>>(c,make_float3(s->f.mid.x,1.f,s->f.mid.z),r.zone->foamPos,r.zone->foamVel,r.zone->cap,s->image,s->spray);
+    stages.mark("draw  spray");
     Shot screen=c;screen.w=r.w;screen.h=r.h;screen.focus=r.cam.focus;
     const dim3 full((r.w+7)/8,(r.h+7)/8,1);
     bool done=false;
@@ -1043,6 +1276,7 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
     screen.sharp=done?.18f:c.still>0?.35f:.85f;
     present<<<full,b>>>(screen,s->resolved,s->pixels);
     check(cudaGetLastError(),"draw");
+    stages.mark(done?"draw  DLSS":"draw  smooth and show");
     std::swap(s->history,s->resolved);
     return s->pixels;
 }

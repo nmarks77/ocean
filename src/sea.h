@@ -21,8 +21,31 @@ struct SeaWave { float kx,kz,k,omega,amp,phase; };
 struct SeaState { float time=0,storm=0; SeaWave w[SeaWaves]; };
 // An oar blade in the water. The impulse is what it gives to the water this step.
 struct OarBlade {float3 at{},impulse{};float reach=0,stir=0,drip=0;float3 along{},speed{};};
+// Optimization: the fine zone only needs its own water near the surface. This is
+// the height, above every spot of the tile, where that water ends and the sea
+// takes over. It follows the waves and dips under the boat.
+struct SeaFloor {
+    const float* map=nullptr;int n=0;float texel=4.f;     // heights on the card, none: down to the seabed
+    float x=0,z=0,cap=1e9f,high=-1e9f;                    // stay below cap around x,z. high: no point is higher
+};
+#if defined(__CUDACC__) || defined(SEA_CPU)
+__device__ inline float floorAt(const SeaFloor& f,float x,float z){
+    if(!f.map)return -1000.f;
+    float dx=x-f.x,dz=z-f.z;
+    dx-=SeaL*rintf(dx*(1.f/SeaL));dz-=SeaL*rintf(dz*(1.f/SeaL));
+    const float cap=f.cap+.8f*fmaxf(0.f,sqrtf(dx*dx+dz*dz)-9.f);
+    x=x*(1.f/f.texel)-.5f;z=z*(1.f/f.texel)-.5f;
+    float fx=floorf(x),fz=floorf(z);
+    int i=int(fx)%f.n,j=int(fz)%f.n;if(i<0)i+=f.n;if(j<0)j+=f.n;
+    const int i1=i+1==f.n?0:i+1,j1=j+1==f.n?0:j+1;
+    fx=x-fx;fz=z-fz;
+    const float a=(f.map[i+f.n*j]*(1.f-fx)+f.map[i1+f.n*j]*fx)*(1.f-fz)+(f.map[i+f.n*j1]*(1.f-fx)+f.map[i1+f.n*j1]*fx)*fz;
+    return fmaxf(1.f,fminf(a,cap));
+}
+#endif
+constexpr float FloorSteep=1.5f;                          // the lower rim is thinner than the sides
 // The water surface as the renderer last built it.
-struct SeaVolume {const ushort2* data=nullptr;int vr=0,nx=0,ny=0,nz=0;};
+struct SeaVolume {const ushort2* data=nullptr;int vr=0,nx=0,ny=0,nz=0;float peak=0;SeaFloor floor{};};
 struct Sea {
     int R=0,count=0,cap=0,frame=0;
     float4 *pos=nullptr,*vel=nullptr,*foamPos=nullptr,*foamVel=nullptr;
@@ -39,6 +62,10 @@ struct Sea {
     float felt[10]{};            // per blade: water velocity around it, share under water, spare
     Hull hull{};                 // as the last step saw it
     float push[8]{};             // impulse, turning impulse and wet area of the hull
+    bool tuned=false;            // Optimization on: same water, less waste
+    float top=0;                 // set before a step: highest drawn water, 0 unknown
+    float keel=1e9f;             // fine zone only: the floor stays below this near the boat
+    SeaFloor floor{};            // fine zone only: as the last step used it
     void* impl=nullptr;
 };
 struct SeaHealth { unsigned invalid=0,outside=0,spray=0,spare=0; double px=0,py=0,pz=0,y=0,e=0; float peak=0; };

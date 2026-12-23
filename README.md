@@ -2,13 +2,13 @@
 
 Row a wooden boat through an endless storm. Every wave near you is simulated water, not an animated surface. The hull floats on the water pressure, the oar blades push the water, and that push is what moves the boat and leaves the wake.
 
-![A rowboat climbs a breaking wave, trailing a white wake, with a lighthouse on a rock in the distance.](docs/rowing.jpg)
+![A rowboat meets a breaking wave under heavy storm clouds, trailing a white wake, with a lighthouse on a rock in the distance.](docs/rowing.jpg)
 
 *Path traced in real time on an RTX 4090.*
 
-| | |
-| --- | --- |
-| ![The boat from above, with foam along the hull and a white swirl where each oar left the water.](docs/wake.jpg) | ![The same sea at night, lit by the lighthouse lamp.](docs/night.jpg) |
+| | | |
+| --- | --- | --- |
+| ![The boat from above, with foam along the hull and a white swirl where each oar left the water.](docs/wake.jpg) | ![The same sea at night under moonlit clouds, with light fog around the lighthouse lamp.](docs/night.jpg) | ![Thick fog at dusk. The lighthouse is a dim shape with a warm glow at the top.](docs/fog.jpg) |
 
 Ocean grew out of [Dam Break](https://github.com/nmarks77/dam-break) and is a step towards a game about a lighthouse keeper in a storm.
 
@@ -16,7 +16,7 @@ Ocean grew out of [Dam Break](https://github.com/nmarks77/dam-break) and is a st
 
 This is a Windows x64 source project.
 
-- Use an NVIDIA RTX GPU. The build targets compute capability 8.9 (RTX 40 series) with `sm_89` machine code and `compute_89` PTX. Older GPUs need a different target in [environment.cmd](src/environment.cmd) and are untested. The default settings use about 3.2 GB of GPU memory. Only an RTX 4090 has been tested.
+- Use an NVIDIA RTX GPU. The build targets compute capability 8.9 (RTX 40 series) with `sm_89` machine code and `compute_89` PTX. Older GPUs need a different target in [environment.cmd](src/environment.cmd) and are untested. The default settings use about 3.2 GB of GPU memory, or 4.6 GB with Optimization and clouds on. Only an RTX 4090 has been tested.
 - Install Visual Studio 2022 Build Tools with **Desktop development with C++**, the Windows SDK and the CUDA Toolkit. Tested with CUDA 12.6. Set `CUDA_PATH` if the toolkit is outside the default location.
 - Get the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) separately, with its Git LFS files, and review its license. Keep it outside this repository. The build needs it, even if you play with DLSS off.
 
@@ -37,6 +37,9 @@ The build puts the models and the DLSS runtime files beside `Ocean.exe`.
 | **W A S D** | Row: ahead, turn, back. **W** with **A** or **D** rows on one side only. In the free camera, move over the water |
 | **1** to **5** | Calm, Swell, Rough, Storm, Monster storm |
 | **L** | Gray day, Dusk, Night |
+| **K** | Volumetric clouds on or off |
+| **G** | Sea fog: off, light, thick |
+| **O** | Optimization on or off. Much faster path tracing, see [Speed](#speed) |
 | **C** | Camera: follow the boat, aboard, free |
 | Drag, scroll | Look around, change distance or height |
 | **T**, **R** | Drop the boat again, start a new sea |
@@ -53,17 +56,18 @@ Hold **Shift** with **N**, **B** or **U** to step backwards.
 
 ## Speed
 
-Measured on an RTX 4090 at 2560 x 1440 while rowing in the Rough setting.
+Measured on an RTX 4090 at 2560 x 1440 while rowing in the Rough setting. Path tracing uses DLSS Quality and Ray Reconstruction. Expect a few fps of difference between runs.
 
-| Lighting | Fine water | fps |
-| --- | --- | ---: |
-| Path tracing, DLSS Quality, Ray Reconstruction | Off | 38 |
-| Same | 8.3 cm | 32 |
-| Same | 6.3 cm (default) | 28 |
-| Same | 5 cm | 23 |
-| Path tracing off, DLSS off | 6.3 cm | 58 |
+| Lighting | Fine water | Optimization off | Optimization on |
+| --- | --- | ---: | ---: |
+| Path tracing | 6.3 cm (default) | 25 fps | 39 fps |
+| Path tracing, clouds | 6.3 cm | 26 fps | 38 fps |
+| Path tracing | 5 cm | 21 fps | 34 fps |
+| Path tracing off, DLSS off | 6.3 cm | 58 fps | 68 fps |
 
-The view from the seat and the storm settings run a little slower with path tracing, at about 24 to 26 fps.
+Clouds take about 0.5 ms per frame and fog about 0.3 ms.
+
+Optimization starts off. Press **O** to switch it on. It keeps the fine water only near the surface, skips empty air and models that a ray cannot hit, and runs the path tracer as a row of small programs instead of a big one. The light is the same, but the waves and spray around the boat do not match exactly.
 
 ## How it works
 
@@ -71,6 +75,8 @@ The view from the seat and the storm settings run a little slower with path trac
 - **The boat** is a solid inside the simulation. Pressure on the wood is all that lifts, tilts and slows it, and the same pressure pushes the water aside.
 - **The fine water** is a second, finer solver in an 8 m square that travels with the boat. Its rim is refilled from the sea on every step and its motion is handed back, so waves roll in and the wake rolls out.
 - **The foam** near the boat is bubbles inside the water that light passes through.
+- **The clouds** are a ray-marched layer between about 600 and 2200 m, lit by the sun or moon. Stronger storms close the sky. They are painted into a map of the whole sky, a sixteenth of it per frame. Water reflections and daylight read the same map, so clouds cost little.
+- **The fog** lies on the water and drifts in banks. The lighthouse beams show up where they cross it.
 - **The renderer** marches rays through the 3-D water. The optional path tracer reuses samples between pixels and frames. See Lin et al., [Generalized Resampled Importance Sampling](https://research.nvidia.com/labs/rtr/publication/lin2022generalized/).
 
 ### Known limits
@@ -79,7 +85,8 @@ The view from the seat and the storm settings run a little slower with path trac
 - The wake fades when it leaves the 8 m square.
 - The torn pattern in thin foam and the finest wind ripples are drawn on top of the simulation.
 - The lighthouse stays on the horizon. You cannot reach it, and waves pass through its shore.
-- From the seat, a thin line of water can show along the inside of the planks.
+- The moon lights the clouds at night but is not drawn yet.
+- Reflections see a smooth fog without its banks.
 
 This is a visual simulation, not a tool for engineering or navigation.
 
@@ -93,8 +100,10 @@ The boat, lighthouse and island are in [models](models) as `.glb` files with the
 - [zone.cuh](src/zone.cuh): the fine water that travels with the boat.
 - [coupling.cuh](src/coupling.cuh), [hull.h](src/hull.h), [boat.h](src/boat.h): the hull, the oars and how they trade forces with the water.
 - [view.cu](src/view.cu), [surface.cuh](src/surface.cuh), [shade.cuh](src/shade.cuh): the water surface and the fast renderer.
+- [clouds.cuh](src/clouds.cuh), [weather.h](src/weather.h): clouds, fog and their light.
 - [path.cuh](src/path.cuh), [scene.cuh](src/scene.cuh): the path tracer and the models.
 - [dlss.cpp](src/dlss.cpp), [ngx.cpp](src/ngx.cpp): the DLSS adapter.
+- [timing.h](src/timing.h): times each stage for `--bench --profile`.
 
 `src\build\Ocean.exe --check --report check.txt` runs the built-in checks for every storm level, water quality and light setting. It takes a few minutes.
 

@@ -6,7 +6,12 @@
 // the sea's pressure, and is steered to the sea's flow. Further in it is free.
 constexpr float RimPour=1.f,RimFollow=3.6f;
 DEV float edgeOf(float dx,float dz){return .5f*ZoneL-fmaxf(fabsf(dx),fabsf(dz));}
-DEV float zoneEdge(const Grid& g,float4 p){return edgeOf(nearest(p.x-g.link.c.x,ZoneL),nearest(p.z-g.link.c.z,ZoneL));}
+// The same measure towards the floor, dx and dz from the middle of the zone.
+DEV float floorOf(const Link& l,float dx,float y,float dz){return l.floor.map?(y-floorAt(l.floor,l.c.x+dx,l.c.z+dz))*FloorSteep:1000.f;}
+DEV float zoneEdge(const Grid& g,float4 p){
+    float dx=nearest(p.x-g.link.c.x,ZoneL),dz=nearest(p.z-g.link.c.z,ZoneL);
+    return fminf(edgeOf(dx,dz),floorOf(g.link,dx,p.y,dz));
+}
 // The same place in the other water.
 DEV float3 there(const Link& l,float dx,float y,float dz){return make_float3(around(l.c.x+dx,l.L),y,around(l.c.z+dz,l.L));}
 DEV float2 otherFace(const Link& l,int k,float3 p){
@@ -60,20 +65,30 @@ __global__ void zoneDrain(Grid g,float4* p,u32* spare,u32* count){
     if(i>=g.n)return;
     float4 a=p[i];
     if(a.w>=0.f){
-        if(zoneEdge(g,a)>=RimPour)return;
+        // Every step replaces the water at the sides. On the floor only what sinks
+        // below it goes, so that most markers keep their place in memory.
+        const float dx=nearest(a.x-g.link.c.x,ZoneL),dz=nearest(a.z-g.link.c.z,ZoneL);
+        if(edgeOf(dx,dz)>=RimPour&&floorOf(g.link,dx,a.y,dz)>=0.f)return;
         p[i].w=-1.f;
     }
     spare[atomicAdd(count,1u)]=u32(i);
 }
-__global__ void zonePour(Grid g,bool all,float4* p,float4* v,const u32* spare,u32* count,u32 limit){
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=g.fx*g.fy*g.fz)return;
-    int x=i%g.fx,z=i/g.fx%g.fz,y=i/(g.fx*g.fz);
+template<class V> DEV void pourSite(const Grid& g,const float4* base,int x,int y,int z,bool all,float4* p,V* v,const u32* spare,u32* count,u32 limit){
+    const int i=x+g.fx*(z+g.fz*y);
     // Every site keeps its own small offset, so that refilled water stands still.
     float4 a=make_float4((x+.5f+(rand01(3u*i)-.5f)*.3f)*g.unit,(y+.5f+(rand01(3u*i+1u)-.5f)*.3f)*g.unit,(z+.5f+(rand01(3u*i+2u)-.5f)*.3f)*g.unit,0.f);
     const Link& l=g.link;
     float dx=nearest(a.x-l.c.x,ZoneL),dz=nearest(a.z-l.c.z,ZoneL);
-    if(!all&&edgeOf(dx,dz)>=RimPour)return;
+    const float up=floorOf(l,dx,a.y,dz);
+    if(up<0.f)return;
+    if(!all&&edgeOf(dx,dz)>=RimPour){
+        // The floor: fill gaps in cells that lie fully above it. A full cell has 8.
+        if(up>=RimPour)return;
+        const int cy=int(a.y*g.cell);
+        if(floorOf(l,dx,cy/g.cell,dz)<0.f)return;
+        const float full=base[1+int(a.x*g.cell)+g.row*(1+cy)+g.plane*(1+int(a.z*g.cell))].w;
+        if(rand01(u32(i)*7u+g.step*2654435761u)>=(6.6f-full)*.25f)return;
+    }
     float3 o=there(l,dx,a.y,dz);
     float2 w=otherSurface(l,o);
     if(w.x<.46f)return;
@@ -86,7 +101,39 @@ __global__ void zonePour(Grid g,bool all,float4* p,float4* v,const u32* spare,u3
     if(j>=limit)return;
     a.w=__saturatef(w.y/fmaxf(w.x,.3f));
     p[j]=inside(g,a);
-    v[j]=make_float4(otherFlow(l,0,o),otherFlow(l,1,o),otherFlow(l,2,o),rand01(i*31u+5u));
+    store(v,int(j),make_float4(otherFlow(l,0,o),otherFlow(l,1,o),otherFlow(l,2,o),rand01(i*31u+5u)));
+}
+template<class V>
+__global__ void zonePour(Grid g,const float4* base,bool all,float4* p,V* v,const u32* spare,u32* count,u32 limit){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<g.fx*g.fy*g.fz)pourSite(g,base,i%g.fx,i/(g.fx*g.fz),i/g.fx%g.fz,all,p,v,spare,count,limit);
+}
+// Optimization: the same sites without a look at all the others. Part 0 is the
+// strip where X wraps, part 1 the one where Z wraps, part 2 the floor between.
+struct Rim {int wide,tall,deep;};
+template<int part,class V>
+__global__ void zonePourRim(Grid g,const float4* base,Rim r,float4* p,V* v,const u32* spare,u32* count,u32 limit){
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    // First column of the strips: just inside the far edge of the zone.
+    auto from=[&](float c){return int(floorf((c+.5f*ZoneL-RimPour)*g.scale))-1;};
+    auto inStrip=[&](int a,float c){int q=(a-from(c))%g.fx;if(q<0)q+=g.fx;return q<r.wide;};
+    auto strip=[&](int a,float c){int q=(from(c)+a)%g.fx;return q<0?q+g.fx:q;};
+    if(part==0){
+        if(i>=r.wide*g.fz*r.tall)return;
+        pourSite(g,base,strip(i%r.wide,g.link.c.x),i/(r.wide*g.fz),i/r.wide%g.fz,false,p,v,spare,count,limit);
+    }else if(part==1){
+        if(i>=g.fx*r.wide*r.tall)return;
+        const int x=i%g.fx;
+        if(!inStrip(x,g.link.c.x))pourSite(g,base,x,i/(g.fx*r.wide),strip(i/g.fx%r.wide,g.link.c.z),false,p,v,spare,count,limit);
+    }else{
+        if(i>=g.fx*g.fz*r.deep)return;
+        const int x=i%g.fx,z=i/g.fx%g.fz;
+        if(inStrip(x,g.link.c.x)||inStrip(z,g.link.c.z))return;
+        const Link& l=g.link;
+        const float X=(x+.5f)*g.unit,Z=(z+.5f)*g.unit;
+        const int y=int(floorf(floorAt(l.floor,l.c.x+nearest(X-l.c.x,ZoneL),l.c.z+nearest(Z-l.c.z,ZoneL))*g.scale))-1+i/(g.fx*g.fz);
+        if(y>=0&&y<g.fy)pourSite(g,base,x,y,z,false,p,v,spare,count,limit);
+    }
 }
 // The rim takes the sea's pressure and is left out of the solve.
 __global__ void zonePressure(Grid g,const float4* base,float2* coeff,float* pressure){
@@ -96,10 +143,11 @@ __global__ void zonePressure(Grid g,const float4* base,float2* coeff,float* pres
     float X=(x-.5f)*h,Y=(y-.5f)*h,Z=(z-.5f)*h;
     const Link& l=g.link;
     float dx=nearest(X-l.c.x,ZoneL),dz=nearest(Z-l.c.z,ZoneL);
-    if(edgeOf(dx,dz)>=.8f)return;
+    const float up=floorOf(l,dx,Y,dz);
+    if(fminf(edgeOf(dx,dz),up)>=.8f)return;
     int j=packed(g,x,y,z);
     coeff[j]=make_float2(0.f,0.f);
-    pressure[j]=phi(base[x+g.row*y+g.plane*z])>0.f?otherPressure(l,there(l,dx,Y,dz))*l.ratio:0.f;
+    pressure[j]=up<.8f||phi(base[x+g.row*y+g.plane*z])>0.f?otherPressure(l,there(l,dx,Y,dz))*l.ratio:0.f;
 }
 __global__ void zoneFollow(Grid g,const float4* base,float2* pair){
     int x=blockIdx.x*blockDim.x+threadIdx.x+1,y=blockIdx.y*blockDim.y+threadIdx.y+1,z=blockIdx.z+1;
@@ -107,7 +155,7 @@ __global__ void zoneFollow(Grid g,const float4* base,float2* pair){
     const float h=1.f/g.cell;
     float X=(x-.5f)*h,Y=(y-.5f)*h,Z=(z-.5f)*h;
     const Link& l=g.link;
-    float dx=nearest(X-l.c.x,ZoneL),dz=nearest(Z-l.c.z,ZoneL),e=edgeOf(dx,dz);
+    float dx=nearest(X-l.c.x,ZoneL),dz=nearest(Z-l.c.z,ZoneL),e=fminf(edgeOf(dx,dz),floorOf(l,dx,Y,dz));
     if(e>=RimFollow)return;
     float k=e<=RimPour?1.f:(RimFollow-e)/(RimFollow-RimPour);
     k=e<=RimPour?1.f:1.f-powf(1.f-.5f*k*k,96.f*g.dt);
@@ -127,6 +175,7 @@ __global__ void zoneReturn(Grid g,const float4* base,float2* pair){
     float X=(x-.5f)*h,Y=(y-.5f)*h,Z=(z-.5f)*h;
     const Link& l=g.link;
     float dx=nearest(X-l.c.x,g.L),dz=nearest(Z-l.c.z,g.L),e=edgeOf(dx,dz);
+    if(e>0.f)e=fminf(e,floorOf(l,dx,Y-.5f*h,dz));
     if(e<=RimFollow)return;
     int i=x+g.row*y+g.plane*z;
     if(base[i].w<2.f||otherFill(l,there(l,dx,Y,dz))<4.f)return;
@@ -153,6 +202,7 @@ __global__ void zoneLevel(Grid g,const float4* base,float2* coeff){
     const float h=1.f/g.cell;
     const Link& l=g.link;
     float dx=nearest((x-.5f)*h-l.c.x,g.L),dz=nearest((z-.5f)*h-l.c.z,g.L),e=edgeOf(dx,dz),Y=(y-.5f)*h;
+    if(e>0.f)e=fminf(e,floorOf(l,dx,Y-1.5f*h,dz));
     if(e<=1.5f)return;
     float mine=0.f,want=0.f;
     // Two cells up and down is enough to see where the surface lies.

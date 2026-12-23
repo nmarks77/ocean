@@ -13,7 +13,7 @@ struct SceneMesh {
 struct Scene {
     SceneMesh m[SceneMeshes];                        // 0 is the boat
     Hull hull;                                       // unwrapped, next to the camera
-    float3 centre;float reach;                       // sphere around the boat
+    static constexpr bool quick=false;
 };
 struct Hit {float t,u,v;unsigned id;};               // id: mesh number + 1 in the top bits, 0 is water or sky
 DEV int hitMesh(const Hit& h){return int(h.id>>28)-1;}
@@ -67,11 +67,89 @@ template<bool any> DEV bool traceMesh(const SceneMesh& m,unsigned id,float3 o,fl
         n=stack[--top];
     }
 }
-// Bits of mask choose meshes. best.t is the farthest distance of interest.
-template<bool any> DEV bool traceScene(const Scene& c,float3 o,float3 d,float t0,Hit& best,int mask=31){
+// Optimization: spheres around every model, and around boat with oars and rock
+// with lighthouse, so that most rays skip them after two short tests.
+struct QuickScene:Scene {float4 ball[SceneMeshes],group[2];static constexpr bool quick=true;};
+// Can this ray touch a sphere before distance far?
+DEV bool passes(const float4& s,float3 o,float3 d,float far){
+    const float3 r=make_float3(s.x-o.x,s.y-o.y,s.z-o.z);
+    const float b=dot3(r,d),q=dot3(r,r)-s.w*s.w;
+    if(q<=0.f)return true;
+    const float w=b*b-q;
+    return b>0.f&&w>=0.f&&b-sqrtf(w)<=far;
+}
+// All models in one loop, for programs where neighbouring rays go different ways:
+// a ray in the boat and one in the lighthouse still take their steps together.
+template<class S> DEV bool traceModels(const S& c,float3 from,float3 way,float t0,Hit& best){
+    int mask=0;
+    if(passes(c.group[0],from,way,best.t))mask|=Aboard;
+    if(passes(c.group[1],from,way,best.t))mask|=6;
+    int stack[44],top=0,n=-1,k=-1;
+    float3 o=from,d=way,inv=way;
+    const float4* node=nullptr;const MeshTri* tri=nullptr;
+    auto load=[&](int i){MeshNode q;const float4 a=node[2*i],b=node[2*i+1];q.lo[0]=a.x;q.lo[1]=a.y;q.lo[2]=a.z;memcpy(&q.left,&a.w,4);q.hi[0]=b.x;q.hi[1]=b.y;q.hi[2]=b.z;memcpy(&q.count,&b.w,4);return q;};
     bool found=false;
+    int left=0,count=0;
+    float at;
+    for(;;){
+        if(n<0){
+            if(top)n=stack[--top];
+            else{
+                do if(++k>=SceneMeshes)return found;
+                while(!(mask>>k&1)||!c.m[k].on||!passes(c.ball[k],from,way,best.t));
+                const SceneMesh& m=c.m[k];
+                const float3 r=from-m.o;
+                o=make_float3(dot3(r,m.ax),dot3(r,m.ay),dot3(r,m.az));
+                d=make_float3(dot3(way,m.ax),dot3(way,m.ay),dot3(way,m.az));
+                inv=make_float3(safe(d.x),safe(d.y),safe(d.z));
+                node=reinterpret_cast<const float4*>(m.node);tri=m.tri;
+                if(!enter(load(0),o,inv,t0,best.t,at))continue;
+                n=0;
+            }
+            const float4 a=node[2*n],b=node[2*n+1];memcpy(&left,&a.w,4);memcpy(&count,&b.w,4);
+        }
+        if(count){
+            for(int i=left;i<left+count;i++){
+                const float2* w=reinterpret_cast<const float2*>(tri+i);      // 40 bytes in five reads
+                const float2 a=w[0],b=w[1],g=w[2],h=w[3],j=w[4];
+                const float3 e1=make_float3(b.y,g.x,g.y),e2=make_float3(h.x,h.y,j.x);
+                float3 p=make_float3(d.y*e2.z-d.z*e2.y,d.z*e2.x-d.x*e2.z,d.x*e2.y-d.y*e2.x);
+                float det=dot3(e1,p);
+                if(fabsf(det)<1e-12f)continue;
+                float q=1.f/det;
+                float3 s=o-make_float3(a.x,a.y,b.x);
+                float u=dot3(s,p)*q;
+                if(u<0.f||u>1.f)continue;
+                float3 x=make_float3(s.y*e1.z-s.z*e1.y,s.z*e1.x-s.x*e1.z,s.x*e1.y-s.y*e1.x);
+                float v=dot3(d,x)*q;
+                if(v<0.f||u+v>1.f)continue;
+                float t=dot3(e2,x)*q;
+                if(t<=t0||t>=best.t)continue;
+                best.t=t;best.u=u;best.v=v;best.id=unsigned(k+1)<<28|unsigned(i);found=true;
+            }
+            n=-1;
+        }else{
+            const int first=left;
+            const MeshNode l=load(first),r=load(first+1);
+            float a,b;
+            const bool x=enter(l,o,inv,t0,best.t,a),y=enter(r,o,inv,t0,best.t,b);
+            if(!x&&!y){n=-1;continue;}
+            const bool second=!x||(y&&b<a);
+            if(x&&y&&top<44)stack[top++]=first+(second?0:1);
+            n=first+(second?1:0);left=second?r.left:l.left;count=second?r.count:l.count;
+        }
+    }
+}
+// Bits of mask choose meshes. best.t is the farthest distance of interest.
+template<bool any,class S> DEV bool traceScene(const S& c,float3 o,float3 d,float t0,Hit& best,int mask=31){
+    bool found=false;
+    if constexpr(S::quick){
+        if((mask&Aboard)&&!passes(c.group[0],o,d,best.t))mask&=~Aboard;
+        if((mask&6)&&!passes(c.group[1],o,d,best.t))mask&=~6;
+    }
     for(int k=0;k<SceneMeshes;k++){
         if(!(mask>>k&1))continue;
+        if constexpr(S::quick)if(!passes(c.ball[k],o,d,best.t))continue;
         found|=traceMesh<any>(c.m[k],unsigned(k+1)<<28,o,d,t0,best);
         if(any&&found)return true;
     }
@@ -81,7 +159,7 @@ DEV bool aboard(int solid){return solid==1||solid>3;}
 DEV Hit noHit(float far){Hit h;h.t=far;h.u=h.v=0.f;h.id=0u;return h;}
 // Water along a ray. The water volume runs on through the hull so that distant
 // copies of the tile show no hole. Here, beside the real boat, that part is skipped.
-DEV float seaHit(const Field& f,const Scene& c,float3 o,float3 d,float t0,float far,int steps){
+template<class S> DEV float seaHit(const Field& f,const S& c,float3 o,float3 d,float t0,float far,int steps){
     const Hull& h=c.hull;
     if(!h.on)return traceWater(f,o,d,t0,far,steps);
     float3 r=o-h.c;
@@ -94,7 +172,9 @@ DEV float seaHit(const Field& f,const Scene& c,float3 o,float3 d,float t0,float 
         float t=traceWater(f,o,d,t0,far,steps);
         if(t<0.f)return t;
         float s=hullmath::at(h,r+d*t);
-        if(s>-.10f&&!(within&&s<=.02f&&hullmath::at(h,r+d*(t+.15f))<s))return t;
+        if(s>.02f)return t;
+        // Between the two faces of a plank: real only for a ray from outside.
+        if(s>-.10f&&!within&&hullmath::at(h,r+d*fmaxf(t0,t-.15f))>=s)return t;
         for(int j=0;j<40&&s<=.02f;j++){t+=fmaxf(.10f,-s*.9f);s=hullmath::at(h,r+d*t);}
         t0=t+.02f;
         if(t0>far)return -1.f;

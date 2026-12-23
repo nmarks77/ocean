@@ -164,6 +164,7 @@ struct Boat {
     }
     // One frame of sea, fine zone and boat. level(x,z) is the drawn water height.
     template<class Level> void step(Sea& sea,Sea* zone,const SeaVolume& vol,float wall,Level level){
+        sea.top=vol.data?vol.peak:0.f;
         if(!ready){seaStep(sea,wall);return;}
         const float whole=wall*TimeScale;
         const bool fine=zone&&zone->impl&&vol.data;
@@ -183,7 +184,7 @@ struct Boat {
         for(int n=0;n<Parts;n++){
             OarBlade give[2];float3 J[2];
             for(int k=0;k<2;k++){stroke(oar[k],level(x+oar[k].blade.x,z+oar[k].blade.z),dt);J[k]=pullOn(oar[k],zone->felt+5*k,dt,give[k]);}
-            move(dt);seaHull(*zone,hull(),d);seaBlades(*zone,give);
+            move(dt);seaHull(*zone,hull(),d);seaBlades(*zone,give);zone->keel=float(y)-3.6f;
             // Look a little astern, where the wake is.
             float3 a,b,c;axes(a,b,c);float l=std::sqrt(a.x*a.x+a.z*a.z)+1e-3f;
             trail=add(trail,mul(add(make_float3(-a.x/l*2.6f,0,-a.z/l*2.6f),mul(trail,-1.f)),1-std::exp(-dt*3.f)));

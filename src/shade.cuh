@@ -1,5 +1,5 @@
 // The fast renderer's water: one reflection, one refraction.
-DEV float3 shadeWater(const Field& f,const Shot& s,const Scene& c,float3 p,float3 d,float t,unsigned seed){
+template<class S> DEV float3 shadeWater(const Field& f,const Shot& s,const S& c,float3 p,float3 d,float t,unsigned seed){
     Skin k=skinAt<true>(f,s,p,d,t);
     float3 n=facingNormal(k.n,d,.070f+.10f*fabsf(d.y));
     float facing=fminf(-.02f,dot3(n,d)),sigma=sqrtf(.5f*(k.varX+k.varZ));
@@ -38,7 +38,7 @@ DEV float3 shadeWater(const Field& f,const Shot& s,const Scene& c,float3 p,float
     float3 g=unit(mix(v,r,.35f));
     if(traceScene<false>(c,p+k.broad*.25f,g,.05f,seen)){
         float3 at=p+k.broad*.25f+g*seen.t;
-        mirror=mix(s.m.low,shadeSolid(s,skinSolid(f,s,c,seen,at,g,(t+seen.t)*2.f/s.focus,false),g),expf(-seen.t/s.m.fog));
+        mirror=mix(haze(s,g),shadeSolid(s,skinSolid(f,s,c,seen,at,g,(t+seen.t)*2.f/s.focus,false),g),airClear(s,p.y,g.y,seen.t));
         hidden*=.35f;
     }
     mirror=mix(mirror,body*.75f+mirror*.24f,hidden*mixf(1.f,.6f,ramp(90.f,170.f,t)));

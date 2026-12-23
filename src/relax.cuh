@@ -102,7 +102,7 @@ __global__ void smoothPressure(Grid g,const float2* __restrict__ coeff,float* p,
 }
 void solvePressure(const Grid& g,const float4* base,const float2* coeff,float* p,float* memory,const HullBox* hull){
     Coarse c=coarseGrid(g,memory);
-    const dim3 block(32,4,1),full((g.nx+31)/32,(g.ny+3)/4,g.nz),half((g.nx/2+31)/32,(g.ny+3)/4,g.nz);
+    const dim3 block(32,4,1),full((g.nx+31)/32,(g.rows+3)/4,g.nz),half((g.nx/2+31)/32,(g.rows+3)/4,g.nz);
     // The hull's own cells take part in every sweep, each colour in its turn.
     auto beside=[&](int parity,float omega){
         if(!hull)return;
@@ -120,7 +120,7 @@ void solvePressure(const Grid& g,const float4* base,const float2* coeff,float* p
     smooth(2,1.38f);
     check(cudaMemsetAsync(c.error,0,sizeof(float)*2*c.span+sizeof(unsigned)),"clear coarse error");
     restrictResidual<<<(c.tiles+3)/4,128>>>(g,c,coeff,p,base);
-    const dim3 lower((c.nx/2+31)/32,(c.ny+3)/4,c.nz);
+    const dim3 lower((c.nx/2+31)/32,(g.rows/2+3)/4,c.nz);
     for(int k=0;k<14;++k){
         coarseRelax<0><<<lower,block>>>(c);
         coarseRelax<1><<<lower,block>>>(c);

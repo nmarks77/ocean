@@ -28,117 +28,140 @@ DEV float dielectric(float c,float eta,float& cosT){
     return .5f*(a*a+b*b);
 }
 DEV float3 heaven(const Shot& s,float3 d,int bounce){
-    float3 c=bounce<2?sky(s,d,3):softSky(s,d);
+    float3 c=bounce<2?misted(s,d,sky(s,d,3)):softSky(s,d);
     if(s.m.lamp.x>0.f)c=c+lampGlow(s,d,Far,false);
     return c;
 }
-DEV float lampVisible(const Field& f,const Scene& c,const Shot& s,float3 p,float3 n,float3 l){
+template<class S> DEV float lampVisible(const Field& f,const S& c,const Shot& s,float3 p,float3 n,float3 l){
     if(l.y<=0.f)return 0.f;
     float far=fminf(90.f,(f.peak-p.y)/fmaxf(.02f,l.y)+1.f);
     Hit h=noHit(40.f);
     if(traceScene<true>(c,p+n*.05f,l,.05f,h,Aboard))return 0.f;
     return seaHit(f,c,p+n*.45f+l*.3f,l,.2f,far,70)>0.f?0.f:1.f;
 }
-// Everything seen along direction d that ends at the water point k.
-DEV float3 tracePath(const Field& f,const Shot& s,const Scene& c,Skin k,float3 d,unsigned seed){
-    float3 sum=make_float3(0.f,0.f,0.f),left=make_float3(1.f,1.f,1.f);
-    bool inside=false;
-    const float cap=60.f*luma(ambient(s))+(s.m.lamp.x>0.f?6.f:0.f);
-    for(int b=0;b<s.bounces;b++){
-        const float foam=k.foam*(inside?.8f:1.f);
-        if(k.solid){
-            if(k.glow>0.f)return sum+left*glowOf(s,k,d);
-            if(s.m.lamp.x>0.f&&aboard(k.solid)){
-                float3 l=unit(s.lampAt-k.p);
-                float faceL=__saturatef(dot3(k.n,l));
-                if(faceL>0.f&&dot3(k.broad,l)>0.f)sum=sum+left*k.paint*s.m.lamp*(.034f*(1.f-k.metal)*faceL*lampFlash(s,l)*lampVisible(f,c,s,k.p,k.broad,l));
-            }
-            float F=schlick(-dot3(k.n,d),k.rough)*(1.f-k.metal);
-            float shine=F+k.metal*luma(k.paint),pick=fminf(.9f,fmaxf(.08f,shine/(shine+(1.f-k.metal)*luma(k.paint)+1e-4f)));
-            if(roll(seed)<pick){
-                float a=6.2831853f*roll(seed),r=k.rough*k.rough*sqrtf(-2.f*logf(roll(seed)))*.7f;
-                float3 m=frameAround(k.n,r*cosf(a),r*sinf(a),1.f);
-                d=unit(d-m*(2.f*fminf(-.02f,dot3(m,d))));
-                left=left*((k.paint*k.metal+make_float3(F,F,F))*(1.f/pick));
-            }else{
-                d=around(k.n,seed);
-                left=left*(k.paint*((1.f-k.metal)*(1.f-F)/(1.f-pick)));
-            }
-            float up=dot3(d,k.broad);
-            if(up<.02f)d=unit(d+k.broad*(.04f-2.f*fminf(0.f,up)));
-        }else if(foam>0.f&&roll(seed)<foam){
-            // Foam scatters like fresh snow, dimmer where it is thin.
-            float white=__saturatef(k.tone*.95f);
-            if(inside){sum=sum+left*ambient(s)*(.45f*white);return sum;}
-            if(s.m.lamp.x>0.f){
-                float3 l=unit(s.lampAt-k.p);
-                float face=__saturatef(dot3(k.n,l)*1.4f+.15f);
-                if(face>0.f)sum=sum+left*s.m.lamp*(.030f*white*face*lampFlash(s,l)*lampVisible(f,c,s,k.p,k.broad,l));
-            }
-            d=around(unit(mix(k.broad,k.n,.5f)),seed);
-            left=left*white;
+// A path on its way: everything seen along direction d that ends at the point k.
+struct Walk {Skin k;float3 d,sum,left;unsigned seed;int b;bool inside;};
+DEV void setOut(Walk& w,const Skin& k,float3 d,unsigned seed){
+    w.k=k;w.d=d;w.sum=make_float3(0.f,0.f,0.f);w.left=make_float3(1.f,1.f,1.f);w.seed=seed;w.b=0;w.inside=false;
+}
+// Choose where it goes from this surface. True: it ends here and sum is its light.
+template<bool lamp,class S> DEV bool turn(const Field& f,const Shot& s,const S& c,Walk& w){
+    Skin& k=w.k;float3 &d=w.d,&sum=w.sum,&left=w.left;unsigned& seed=w.seed;bool& inside=w.inside;
+    const int b=w.b;
+    const float foam=k.foam*(inside?.8f:1.f);
+    if(k.solid){
+        if(k.glow>0.f){sum=sum+left*glowOf(s,k,d);return true;}
+        if(lamp&&s.m.lamp.x>0.f&&aboard(k.solid)){
+            float3 l=unit(s.lampAt-k.p);
+            float faceL=__saturatef(dot3(k.n,l));
+            if(faceL>0.f&&dot3(k.broad,l)>0.f)sum=sum+left*k.paint*s.m.lamp*(.034f*(1.f-k.metal)*faceL*lampFlash(s,l)*lampVisible(f,c,s,k.p,k.broad,l));
+        }
+        float F=schlick(-dot3(k.n,d),k.rough)*(1.f-k.metal);
+        float shine=F+k.metal*luma(k.paint),pick=fminf(.9f,fmaxf(.08f,shine/(shine+(1.f-k.metal)*luma(k.paint)+1e-4f)));
+        if(roll(seed)<pick){
+            float a=6.2831853f*roll(seed),r=k.rough*k.rough*sqrtf(-2.f*logf(roll(seed)))*.7f;
+            float3 m=frameAround(k.n,r*cosf(a),r*sinf(a),1.f);
+            d=unit(d-m*(2.f*fminf(-.02f,dot3(m,d))));
+            left=left*((k.paint*k.metal+make_float3(F,F,F))*(1.f/pick));
         }else{
-            float3 n=inside?k.n*-1.f:facingNormal(k.n,d,b==0?.070f+.10f*fabsf(d.y):.05f);
-            if(!inside&&b<2&&s.m.lamp.x>0.f){
-                float3 l=unit(s.lampAt-k.p);
-                float shine=lampShine(k,n,d,l);
-                if(shine>2e-4f)sum=sum+left*s.m.lamp*(shine*lampFlash(s,l)*lampVisible(f,c,s,k.p,k.broad,l));
-            }
-            float3 m=microFacet(k,n,seed);
-            if(dot3(m,d)>-.02f)m=facingNormal(m,d,.05f);
-            float cs=fmaxf(.02f,-dot3(m,d)),ct,eta=inside?1.333f:.7502f;
-            float mirror=dielectric(cs,eta,ct);
-            // Look into the water and at its reflection evenly enough for both to converge.
-            float pick=mirror>=1.f?1.f:fminf(.88f,fmaxf(b==0?.22f:.10f,mirror));
-            if(roll(seed)<pick){
-                left=left*(mirror/pick);
-                d=unit(d+m*(2.f*cs));
-                float up=dot3(d,inside?k.broad*-1.f:k.broad);
-                if(up<.02f){float3 g=inside?k.broad*-1.f:k.broad;d=unit(d+g*(.04f-2.f*fminf(0.f,up)));}
-            }else{
-                left=left*((1.f-mirror)/(1.f-pick));
-                d=unit(d*eta+m*(eta*cs-ct));
-                inside=!inside;
-                float3 g=inside?k.broad*-1.f:k.broad;
-                float go=dot3(d,g);
-                if(go<.05f)d=unit(d+g*(.10f-go));
-                if(b==0)left=left*k.lens;
-            }
+            d=around(k.n,seed);
+            left=left*(k.paint*((1.f-k.metal)*(1.f-F)/(1.f-pick)));
         }
-        float t;
-        const float3 from=k.p+k.broad*(k.solid?.02f:inside?-.05f:.05f);
-        if(inside){
-            float3 glow=make_float3(0.f,0.f,0.f),through=make_float3(1.f,1.f,1.f);
-            const float3 start=k.solid?from:k.p-k.broad*.25f;
-            Hit h=noHit(40.f);
-            traceScene<false>(c,from,d,.01f,h);
-            t=wade<13>(f,s,start,d,roll(seed),glow,through,h.id?fmaxf(.04f,h.t):1e9f);
-            sum=sum+left*glow;left=left*through;
-            if(t<0.f)return sum;
-            if(h.id&&t>=h.t-.001f)k=skinSolid(f,s,c,h,from+d*h.t,d,.06f,false);
-            else k=skinAt<false>(f,s,start+d*t,d,t*18.f+60.f);
+        float up=dot3(d,k.broad);
+        if(up<.02f)d=unit(d+k.broad*(.04f-2.f*fminf(0.f,up)));
+    }else if(foam>0.f&&roll(seed)<foam){
+        // Foam scatters like fresh snow, dimmer where it is thin.
+        float white=__saturatef(k.tone*.95f);
+        if(inside){sum=sum+left*ambient(s)*(.45f*white);return true;}
+        if(lamp&&s.m.lamp.x>0.f){
+            float3 l=unit(s.lampAt-k.p);
+            float face=__saturatef(dot3(k.n,l)*1.4f+.15f);
+            if(face>0.f)sum=sum+left*s.m.lamp*(.030f*white*face*lampFlash(s,l)*lampVisible(f,c,s,k.p,k.broad,l));
+        }
+        d=around(unit(mix(k.broad,k.n,.5f)),seed);
+        left=left*white;
+    }else{
+        float3 n=inside?k.n*-1.f:facingNormal(k.n,d,b==0?.070f+.10f*fabsf(d.y):.05f);
+        if(!inside&&b<2&&lamp&&s.m.lamp.x>0.f){
+            float3 l=unit(s.lampAt-k.p);
+            float shine=lampShine(k,n,d,l);
+            if(shine>2e-4f)sum=sum+left*s.m.lamp*(shine*lampFlash(s,l)*lampVisible(f,c,s,k.p,k.broad,l));
+        }
+        float3 m=microFacet(k,n,seed);
+        if(dot3(m,d)>-.02f)m=facingNormal(m,d,.05f);
+        float cs=fmaxf(.02f,-dot3(m,d)),ct,eta=inside?1.333f:.7502f;
+        float mirror=dielectric(cs,eta,ct);
+        // Look into the water and at its reflection evenly enough for both to converge.
+        float pick=mirror>=1.f?1.f:fminf(.88f,fmaxf(b==0?.22f:.10f,mirror));
+        if(roll(seed)<pick){
+            left=left*(mirror/pick);
+            d=unit(d+m*(2.f*cs));
+            float up=dot3(d,inside?k.broad*-1.f:k.broad);
+            if(up<.02f){float3 g=inside?k.broad*-1.f:k.broad;d=unit(d+g*(.04f-2.f*fminf(0.f,up)));}
         }else{
-            float3 o=k.solid?from:k.p+k.broad*.35f+d*.15f;
-            t=seaHit(f,c,o,d,k.solid?.02f:.15f,420.f,90);
-            Hit h=noHit(t<0.f?700.f:t);
-            traceScene<false>(c,from,d,.01f,h);
-            if(t<0.f&&!h.id)return sum+left*heaven(s,d,b);
-            t=h.t;
-            float clear=expf(-t/s.m.fog);
-            sum=sum+left*s.m.low*(1.f-clear);left=left*clear;
-            k=h.id?skinSolid(f,s,c,h,from+d*t,d,.02f+t/s.focus,false):skinAt<false>(f,s,o+d*t,d,t+40.f);
+            left=left*((1.f-mirror)/(1.f-pick));
+            d=unit(d*eta+m*(eta*cs-ct));
+            inside=!inside;
+            float3 g=inside?k.broad*-1.f:k.broad;
+            float go=dot3(d,g);
+            if(go<.05f)d=unit(d+g*(.10f-go));
+            if(b==0)left=left*k.lens;
         }
-        if(b>1){                                // stop weak paths early, without bias
-            float stay=fminf(.95f,fmaxf(left.x,fmaxf(left.y,left.z)));
-            if(roll(seed)>stay)return sum;
-            left=left*(1.f/fmaxf(.02f,stay));
-        }
-        if(luma(sum)>cap)return sum*(cap/luma(sum));
     }
+    return false;
+}
+// After a surface was found: does the path stop here?
+DEV bool halt(const Shot& s,Walk& w){
+    float3 &sum=w.sum,&left=w.left;
+    if(w.b>1){                              // stop weak paths early, without bias
+        float stay=fminf(.95f,fmaxf(left.x,fmaxf(left.y,left.z)));
+        if(roll(w.seed)>stay)return true;
+        left=left*(1.f/fmaxf(.02f,stay));
+    }
+    const float cap=60.f*luma(ambient(s))+(s.m.lamp.x>0.f?6.f:0.f);
+    if(luma(sum)>cap){sum=sum*(cap/luma(sum));return true;}
+    if(++w.b<s.bounces)return false;
     // Out of bounces. Close with a plain estimate instead of black.
-    float3 rest=inside?ambient(s)*make_float3(.047f,.095f,.084f)
+    const float3 d=w.d;
+    float3 rest=w.inside?ambient(s)*make_float3(.047f,.095f,.084f)
                       :mix(ambient(s)*make_float3(.030f,.062f,.052f),softSky(s,make_float3(d.x,fabsf(d.y)+.2f,d.z)),.22f);
-    return sum+left*rest;
+    sum=sum+left*rest;
+    return true;
+}
+// Follow it to the next surface. True: it is done and sum is its light.
+DEV bool stride(const Field& f,const Shot& s,const Scene& c,Walk& w){
+    if(turn<true>(f,s,c,w))return true;
+    Skin& k=w.k;float3 &d=w.d,&sum=w.sum,&left=w.left;unsigned& seed=w.seed;const bool inside=w.inside;
+    const int b=w.b;
+    float t;
+    const float3 from=k.p+k.broad*(k.solid?.02f:inside?-.05f:.05f);
+    if(inside){
+        float3 glow=make_float3(0.f,0.f,0.f),through=make_float3(1.f,1.f,1.f);
+        const float3 start=k.solid?from:k.p-k.broad*.25f;
+        Hit h=noHit(40.f);
+        traceScene<false>(c,from,d,.01f,h);
+        t=wade<13>(f,s,start,d,roll(seed),glow,through,h.id?fmaxf(.04f,h.t):1e9f);
+        sum=sum+left*glow;left=left*through;
+        if(t<0.f)return true;
+        if(h.id&&t>=h.t-.001f)k=skinSolid(f,s,c,h,from+d*h.t,d,.06f,false);
+        else k=skinAt<false>(f,s,start+d*t,d,t*18.f+60.f);
+    }else{
+        float3 o=k.solid?from:k.p+k.broad*.35f+d*.15f;
+        t=seaHit(f,c,o,d,k.solid?.02f:.15f,420.f,90);
+        Hit h=noHit(t<0.f?700.f:t);
+        traceScene<false>(c,from,d,.01f,h);
+        if(t<0.f&&!h.id){sum=sum+left*heaven(s,d,b);return true;}
+        t=h.t;
+        float clear=airClear(s,k.p.y,d.y,t);
+        sum=sum+left*haze(s,d)*(1.f-clear);left=left*clear;
+        k=h.id?skinSolid(f,s,c,h,from+d*t,d,.02f+t/s.focus,false):skinAt<false>(f,s,o+d*t,d,t+40.f);
+    }
+    return halt(s,w);
+}
+DEV float3 tracePath(const Field& f,const Shot& s,const Scene& c,const Skin& k,float3 d,unsigned seed){
+    Walk w;setOut(w,k,d,seed);
+    while(!stride(f,s,c,w));
+    return w.sum;
 }
 
 struct Reservoirs {uint4 *info,*past;float4 *value,*pastValue,*sum;const Hit* hit;};
@@ -188,6 +211,19 @@ DEV float3 waterSpeed(const Field& f,const Flow& q,float3 p,float3 n){
     return l>90.f?v*(90.f/l):v;
 }
 template<bool spatial>
+DEV void keepPath(const Reservoirs& a,int id,const Pool& r,float3 broad,float t,float floor,int sample,bool last){
+    float W=r.weight/(fmaxf(1.f,r.count)*worth(r.value,floor));
+    uint4 out;out.x=r.key;memcpy(&out.y,&W,4);out.z=unsigned(fminf(255.f,r.count));out.w=packNormal(broad);
+    float4 value=make_float4(r.value.x,r.value.y,r.value.z,t);
+    if(!spatial){a.info[id]=out;a.value[id]=value;}
+    else{
+        float4 m=make_float4(r.value.x*W,r.value.y*W,r.value.z*W,1.f);
+        if(sample>0){float4 z=a.sum[id];m.x+=z.x;m.y+=z.y;m.z+=z.z;m.w+=z.w;}
+        a.sum[id]=m;
+        if(last){a.past[id]=out;a.pastValue[id]=value;}
+    }
+}
+template<bool spatial>
 __global__ void resample(Field f,Shot s,Scene c,Flow flow,Reservoirs a,int sample){
     int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
     if(px>=s.w||py>=s.h)return;
@@ -225,7 +261,7 @@ __global__ void resample(Field f,Shot s,Scene c,Flow flow,Reservoirs a,int sampl
         float W;memcpy(&W,&o.y,4);
         feed(r,o.x,make_float3(v.x,v.y,v.z),W,float(o.z&255u),floor,dice);
         float turn=6.2831853f*roll(dice);
-        for(int n=0;n<2&&!s.plain;n++){
+        for(int n=0;n<s.friends&&!s.plain;n++){
             float far=1.5f+9.f*roll(dice),g=turn+n*2.399963f;
             int i=px+__float2int_rn(cosf(g)*far),j=py+__float2int_rn(sinf(g)*far);
             if(i<0||j<0||i>=s.w||j>=s.h)continue;
@@ -236,16 +272,337 @@ __global__ void resample(Field f,Shot s,Scene c,Flow flow,Reservoirs a,int sampl
             feed(r,o.x,tracePath(f,s,c,k,d,o.x),W,float(o.z&255u),floor,dice);
         }
     }
-    float W=r.weight/(fmaxf(1.f,r.count)*worth(r.value,floor));
-    uint4 out;out.x=r.key;memcpy(&out.y,&W,4);out.z=unsigned(fminf(255.f,r.count));out.w=packNormal(k.broad);
-    float4 value=make_float4(r.value.x,r.value.y,r.value.z,t);
-    if(!spatial){a.info[id]=out;a.value[id]=value;}
-    else{
-        float4 m=make_float4(r.value.x*W,r.value.y*W,r.value.z*W,1.f);
-        if(sample>0){float4 z=a.sum[id];m.x+=z.x;m.y+=z.y;m.z+=z.z;m.w+=z.w;}
-        a.sum[id]=m;
-        if(last){a.past[id]=out;a.pastValue[id]=value;}
+    keepPath<spatial>(a,id,r,k.broad,t,floor,sample,last);
+}
+// Optimization: the same paths, but not one pixel at a time. First every pixel
+// writes down which seeds it wants to follow. Then all these paths walk together,
+// one surface at a time, and at the end every pixel picks from their light.
+struct Errands {
+    unsigned *seed;int *other;float4 *light;          // two for every pixel
+    float4 *ground;                                   // what each pixel shows, 6 rows of the picture
+    int n;
+};
+__global__ void layGround(Field f,Shot s,Scene c,const Hit* hits,Errands e){
+    int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
+    if(px>=s.w||py>=s.h)return;
+    const int id=px+py*s.w;
+    const Hit h=hits[id];
+    if(h.t<0.f)return;
+    const float3 d=rayOf(s,px+.5f+s.jx,py+.5f+s.jy),p=s.eye+d*h.t;
+    const Skin k=h.id?skinSolid(f,s,c,h,p,d,h.t/s.focus,true):skinAt<true>(f,s,p,d,h.t);
+    float4* g=e.ground+id;
+    g[0]=make_float4(k.p.x,k.p.y,k.p.z,float(k.solid));
+    g[e.n]=make_float4(k.broad.x,k.broad.y,k.broad.z,k.width);
+    g[2*e.n]=make_float4(k.n.x,k.n.y,k.n.z,k.foam);
+    g[3*e.n]=make_float4(k.varX,k.varZ,k.tone,k.lens);
+    if(k.solid){g[4*e.n]=make_float4(k.paint.x,k.paint.y,k.paint.z,k.rough);g[5*e.n]=make_float4(k.metal,k.glow,k.open,0.f);}
+}
+DEV Skin ground(const Errands& e,int id){
+    const float4* g=e.ground+id;const float4 a=g[0],b=g[e.n],c=g[2*e.n],d=g[3*e.n];
+    Skin k;k.p=make_float3(a.x,a.y,a.z);k.solid=int(a.w);k.broad=make_float3(b.x,b.y,b.z);k.width=b.w;
+    k.n=make_float3(c.x,c.y,c.z);k.foam=c.w;k.varX=d.x;k.varZ=d.y;k.tone=d.z;k.lens=d.w;
+    if(k.solid){const float4 p=g[4*e.n],q=g[5*e.n];k.paint=make_float3(p.x,p.y,p.z);k.rough=p.w;k.metal=q.x;k.glow=q.y;k.open=q.z;}
+    return k;
+}
+// The same choices as in resample, before any light is known.
+template<bool spatial>
+__global__ void plan(Field f,Shot s,Scene c,Flow flow,Reservoirs a,Errands e,int sample){
+    int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
+    if(px>=s.w||py>=s.h)return;
+    const int id=px+py*s.w;
+    unsigned* seed=e.seed+id;int* other=e.other+id;
+    seed[0]=seed[e.n]=0u;
+    const float t=a.hit[id].t;
+    if(t<0.f)return;
+    const float4 g0=e.ground[id],g1=e.ground[id+e.n];
+    const float3 p=make_float3(g0.x,g0.y,g0.z),broad=make_float3(g1.x,g1.y,g1.z);
+    const int solid=int(g0.w);
+    unsigned root=hashi(unsigned(id)^hashi(s.index*64u+unsigned(sample)+0x812d1a73u)),dice=hashi(root^(spatial?0x989432ddu:0x2d7520a7u));
+    if(!spatial){
+        seed[0]=max(1u,hashi(root^0x1a75fb47u));
+        float x,y,dist;
+        if(s.plain||s.reset||sample+1!=s.spp||!project(s,solid?wasAt(c,solid-1,p):p-waterSpeed(f,flow,p,broad)*s.delta,x,y,dist))return;
+        int i=int(floorf(x-s.jx0)),j=int(floorf(y-s.jy0));
+        if(i<0||j<0||i>=s.w||j>=s.h)return;
+        int q=i+j*s.w;
+        uint4 o=a.past[q];
+        if((o.z&255u)&&fabsf(a.pastValue[q].w-dist)<slack(s,dist,1.5f)&&dot3(unpackNormal(o.w),broad)>.88f){seed[e.n]=max(1u,o.x);other[e.n]=q;}
+    }else{
+        roll(dice);
+        float turn=6.2831853f*roll(dice);
+        for(int n=0;n<s.friends&&!s.plain;n++){
+            float far=1.5f+9.f*roll(dice),g=turn+n*2.399963f;
+            int i=px+__float2int_rn(cosf(g)*far),j=py+__float2int_rn(sinf(g)*far);
+            if(i<0||j<0||i>=s.w||j>=s.h)continue;
+            int q=i+j*s.w;
+            uint4 o=a.info[q];
+            if(!(o.z&255u)||fabsf(a.value[q].w-t)>slack(s,t,4.f)||dot3(unpackNormal(o.w),broad)<.80f)continue;
+            seed[n*e.n]=max(1u,o.x);other[n*e.n]=q;
+            roll(dice);
+        }
     }
+}
+// Errands are handed out in small tiles, so that paths side by side start together.
+DEV int errandPixel(const Shot& s,int i){
+    const int wide=(s.w+7)/8,tile=i>>5,x=(tile%wide)*8+(i&7),y=(tile/wide)*4+(i>>3&3);
+    return x<s.w&&y<s.h?x+y*s.w:-1;
+}
+// The walking. One program that does everything needs so many
+// registers that the card can only hold a third of its threads, and those wait for
+// each other. Here every step has its own small program: choose a direction, look
+// for water, look for models, wade through water. Paths queue up between them.
+enum Line {ToModels,ToWater,Beside,ToWade,MoreModels,OnWater,OnSolid,Lines};
+struct Crowd {
+    float4 *at,*way,*left,*sum,*up,*hit;             // one of each for every errand
+    unsigned *line[Lines],*count;                    // count: waiting in every line, taken from every line, set out
+};
+// Threads of a warp fetch work together and queue their paths together.
+DEV unsigned fetch(unsigned* taken,unsigned& first){
+#ifdef SEA_CPU
+    return first=atomicAdd(taken,1u);
+#else
+    const unsigned lane=threadIdx.x&31u;
+    first=lane?0u:atomicAdd(taken,32u);
+    first=__shfl_sync(~0u,first,0);
+    return first+lane;
+#endif
+}
+DEV void enqueue(const Crowd& q,int to,int from,int until,unsigned task){
+#ifdef SEA_CPU
+    if(to>=0)q.line[to][atomicAdd(q.count+to,1u)]=task;
+#else
+    for(int i=from;i<=until;i++){
+        const unsigned who=__ballot_sync(~0u,to==i);
+        if(!who)continue;
+        const int lane=threadIdx.x&31,lead=__ffs(who)-1;
+        unsigned place=lane==lead?atomicAdd(q.count+i,unsigned(__popc(who))):0u;
+        place=__shfl_sync(~0u,place,lead);
+        if(to==i)q.line[i][place+__popc(who&((1u<<lane)-1u))]=task;
+    }
+#endif
+}
+DEV float4 pack(float3 a,float w){return make_float4(a.x,a.y,a.z,w);}
+DEV float3 xyz(const float4& a){return make_float3(a.x,a.y,a.z);}
+DEV float bits(unsigned u){float a;memcpy(&a,&u,4);return a;}
+DEV unsigned unbits(float a){unsigned u;memcpy(&u,&a,4);return u;}
+DEV unsigned marks(int b,bool inside,int solid){return unsigned(b)|(inside?256u:0u)|unsigned(solid)<<9;}
+// Leaving a surface: where to look first.
+DEV int leave(const QuickScene& c,const Crowd& q,unsigned task,const Walk& w){
+    const Skin& k=w.k;const float3 d=w.d;
+    q.at[task]=pack(k.p,bits(marks(w.b,w.inside,k.solid)));q.way[task]=pack(d,bits(w.seed));
+    q.left[task]=pack(w.left,0.f);q.sum[task]=pack(w.sum,0.f);q.up[task]=pack(k.broad,0.f);
+    q.hit[task]=make_float4(w.inside?40.f:700.f,0.f,0.f,bits(0u));
+    const float3 from=k.p+k.broad*(k.solid?.02f:w.inside?-.05f:.05f);
+    if(w.inside)return passes(c.group[0],from,d,40.f)||passes(c.group[1],from,d,40.f)?ToModels:ToWade;
+    // Light leaving the boat mostly meets the boat again.
+    if(k.solid)return passes(c.group[0],from,d,700.f)||passes(c.group[1],from,d,700.f)?ToModels:Beside;
+    if(!c.hull.on)return ToWater;
+    const float3 r=k.p+k.broad*.35f+d*.15f-c.hull.c;
+    const float b=dot3(r,d),e=dot3(r,r)-c.hull.radius*c.hull.radius;
+    return b*b-e<=0.f||(e>0.f&&b>0.f)?ToWater:Beside;
+}
+// The next surface is known: add what lies between, and queue for its program.
+DEV int arrive(const Shot& s,const Crowd& q,const Errands& e,unsigned task,const float4& at,const float4& way,const float4& up,Hit h,bool water,float far){
+    const unsigned m=unbits(at.w);
+    Walk w;w.b=int(m&255u);w.inside=m>>8&1u;w.d=xyz(way);w.seed=unbits(way.w);
+    const bool solid=m>>9;
+    const float3 p=xyz(at),broad=xyz(up),d=w.d,from=p+broad*(solid?.02f:w.inside?-.05f:.05f);
+    w.left=xyz(q.left[task]);w.sum=xyz(q.sum[task]);
+    float3 next;float width;bool over=false;
+    if(w.inside){
+        if(h.id&&far>=h.t-.001f){next=from+d*h.t;width=.06f;}
+        else{next=(solid?from:p-broad*.25f)+d*far;width=far*18.f+60.f;h.id=0u;}
+    }else if(!water&&!h.id){
+        w.sum=w.sum+w.left*heaven(s,d,w.b);over=true;
+    }else{
+        const float clear=airClear(s,p.y,d.y,h.t);
+        w.sum=w.sum+w.left*haze(s,d)*(1.f-clear);w.left=w.left*clear;
+        if(h.id){next=from+d*h.t;width=.02f+h.t/s.focus;}
+        else{next=(solid?from:p+broad*.35f+d*.15f)+d*h.t;width=h.t+40.f;}
+    }
+    if(over||halt(s,w)){e.light[task]=pack(w.sum,0.f);return -1;}
+    q.at[task]=pack(next,bits(marks(w.b,w.inside,0)));q.way[task]=pack(d,bits(w.seed));
+    q.left[task]=pack(w.left,width);q.sum[task]=pack(w.sum,0.f);
+    if(h.id)q.hit[task]=make_float4(h.t,h.u,h.v,bits(h.id));
+    return h.id?OnSolid:OnWater;
+}
+template<bool lamp>
+__global__ void embark(Field f,Shot s,QuickScene c,Errands e,Crowd q){
+    const unsigned tiles=unsigned((s.w+7)/8)*unsigned((s.h+3)/4)*32u,total=2u*tiles;
+    for(unsigned first;;){
+        const unsigned at=fetch(q.count+2*Lines,first);
+        if(first>=total)return;
+        int to=-1;unsigned task=0;
+        const int id=at<total?errandPixel(s,int(at%tiles)):-1;
+        if(id>=0){
+            task=unsigned(id)+(at>=tiles?unsigned(e.n):0u);
+            const unsigned seed=e.seed[task];
+            if(seed){
+                Walk w;setOut(w,ground(e,id),rayOf(s,id%s.w+.5f+s.jx,id/s.w+.5f+s.jy),seed);
+                if(turn<lamp>(f,s,c,w))e.light[task]=pack(w.sum,0.f);
+                else to=leave(c,q,task,w);
+            }
+        }
+        enqueue(q,to,ToModels,ToWade,task);
+    }
+}
+template<bool lamp,bool solid>
+__global__ void turnAt(Field f,Shot s,QuickScene c,Errands e,Crowd q){
+    const int line=solid?OnSolid:OnWater;
+    const unsigned total=q.count[line];
+    for(unsigned first;;){
+        const unsigned at=fetch(q.count+Lines+line,first);
+        if(first>=total)return;
+        int to=-1;unsigned task=0;
+        if(at<total){
+            task=q.line[line][at];
+            const float4 a=q.at[task],v=q.way[task],l=q.left[task];
+            const unsigned m=unbits(a.w);
+            Walk w;w.d=xyz(v);w.seed=unbits(v.w);w.b=int(m&255u);w.inside=m>>8&1u;
+            if(solid){const float4 g=q.hit[task];Hit h;h.t=g.x;h.u=g.y;h.v=g.z;h.id=unbits(g.w);w.k=skinSolid(f,s,c,h,xyz(a),w.d,l.w,false);}
+            else{w.k=skinAt<false>(f,s,xyz(a),w.d,l.w);w.k.solid=0;}
+            w.left=xyz(l);w.sum=xyz(q.sum[task]);
+            if(turn<lamp>(f,s,c,w))e.light[task]=pack(w.sum,0.f);
+            else to=leave(c,q,task,w);
+        }
+        enqueue(q,to,ToModels,ToWade,task);
+    }
+}
+__global__ void lookForWater(Field f,Shot s,QuickScene c,Errands e,Crowd q){
+    const int line=ToWater;
+    const unsigned total=q.count[line];
+    for(unsigned first;;){
+        const unsigned i=fetch(q.count+Lines+line,first);
+        if(first>=total)return;
+        int to=-1;unsigned task=0;
+        if(i<total){
+            task=q.line[line][i];
+            const float4 at=q.at[task],way=q.way[task],up=q.up[task];
+            const float3 p=xyz(at),n=xyz(up),d=xyz(way);
+            const float t=traceWater(f,p+n*.35f+d*.15f,d,.15f,420.f,90);
+            Hit h=noHit(t<0.f?700.f:t);
+            const float3 from=p+n*.05f;
+            if(passes(c.group[0],from,d,h.t)||passes(c.group[1],from,d,h.t)){q.hit[task]=make_float4(h.t,t<0.f?0.f:1.f,0.f,bits(0u));to=MoreModels;}
+            else to=arrive(s,q,e,task,at,way,up,h,t>=0.f,0.f);
+        }
+        enqueue(q,to,MoreModels,OnSolid,task);
+    }
+}
+__global__ void lookBesideHull(Field f,Shot s,QuickScene c,Errands e,Crowd q){
+    const unsigned total=q.count[Beside];
+    for(unsigned first;;){
+        const unsigned i=fetch(q.count+Lines+Beside,first);
+        if(first>=total)return;
+        int to=-1;unsigned task=0;
+        if(i<total){
+            task=q.line[Beside][i];
+            const float4 at=q.at[task],way=q.way[task],up=q.up[task];
+            const float3 p=xyz(at),n=xyz(up),d=xyz(way);
+            if(unbits(at.w)>>9){
+                const float4 g=q.hit[task];Hit h;h.t=g.x;h.u=g.y;h.v=g.z;h.id=unbits(g.w);
+                const float t=seaHit(f,c,p+n*.02f,d,.02f,fminf(420.f,h.t),90);
+                if(t>=0.f&&t<h.t)h=noHit(t);
+                to=arrive(s,q,e,task,at,way,up,h,t>=0.f&&!h.id,0.f);
+            }else{
+                const float t=seaHit(f,c,p+n*.35f+d*.15f,d,.15f,420.f,90);
+                Hit h=noHit(t<0.f?700.f:t);
+                const float3 from=p+n*.05f;
+                if(passes(c.group[0],from,d,h.t)||passes(c.group[1],from,d,h.t)){q.hit[task]=make_float4(h.t,t<0.f?0.f:1.f,0.f,bits(0u));to=MoreModels;}
+                else to=arrive(s,q,e,task,at,way,up,h,t>=0.f,0.f);
+            }
+        }
+        enqueue(q,to,MoreModels,OnSolid,task);
+    }
+}
+// more: the water was found already. Otherwise it is looked for afterwards.
+template<bool more>
+__global__ void lookForModels(Shot s,QuickScene c,Errands e,Crowd q){
+    const int line=more?MoreModels:ToModels;
+    const unsigned total=q.count[line];
+    for(unsigned first;;){
+        const unsigned i=fetch(q.count+Lines+line,first);
+        if(first>=total)return;
+        int to=-1;unsigned task=0;
+        if(i<total){
+            task=q.line[line][i];
+            const float4 at=q.at[task],way=q.way[task],up=q.up[task],g=q.hit[task];
+            const unsigned m=unbits(at.w);
+            const bool inside=m>>8&1u;
+            const float3 d=xyz(way),from=xyz(at)+xyz(up)*(m>>9?.02f:inside?-.05f:.05f);
+            Hit h=noHit(g.x);
+            traceModels(c,from,d,.01f,h);
+            if(more)to=arrive(s,q,e,task,at,way,up,h,g.y>0.f,0.f);
+            else{if(h.id)q.hit[task]=make_float4(h.t,h.u,h.v,bits(h.id));to=inside?ToWade:Beside;}
+        }
+        if(more)enqueue(q,to,OnWater,OnSolid,task);else enqueue(q,to,Beside,ToWade,task);
+    }
+}
+__global__ void wadeOn(Field f,Shot s,Errands e,Crowd q){
+    const unsigned total=q.count[ToWade];
+    for(unsigned first;;){
+        const unsigned i=fetch(q.count+Lines+ToWade,first);
+        if(first>=total)return;
+        int to=-1;unsigned task=0;
+        if(i<total){
+            task=q.line[ToWade][i];
+            const float4 at=q.at[task],up=q.up[task],g=q.hit[task];float4 way=q.way[task];
+            const float3 p=xyz(at),n=xyz(up),d=xyz(way);
+            const bool solid=unbits(at.w)>>9;
+            Hit h;h.t=g.x;h.u=g.y;h.v=g.z;h.id=unbits(g.w);
+            unsigned seed=unbits(way.w);
+            const float jitter=roll(seed);
+            float3 glow=make_float3(0.f,0.f,0.f),through=make_float3(1.f,1.f,1.f);
+            const float t=wade<13>(f,s,solid?p+n*.02f:p-n*.25f,d,jitter,glow,through,h.id?fmaxf(.04f,h.t):1e9f);
+            const float3 left=xyz(q.left[task]),sum=xyz(q.sum[task])+left*glow;
+            if(t<0.f)e.light[task]=pack(sum,0.f);
+            else{
+                q.left[task]=pack(left*through,0.f);q.sum[task]=pack(sum,0.f);
+                way.w=bits(seed);
+                to=arrive(s,q,e,task,at,way,up,h,true,t);
+            }
+        }
+        enqueue(q,to,OnWater,OnSolid,task);
+    }
+}
+template<bool spatial>
+__global__ void settle(Shot s,Reservoirs a,Errands e,int sample){
+    int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
+    if(px>=s.w||py>=s.h)return;
+    const int id=px+py*s.w;
+    const bool last=sample+1==s.spp;
+    const float t=a.hit[id].t;
+    if(t<0.f){
+        if(!spatial)a.info[id].z=0u;
+        else{if(sample==0)a.sum[id]=make_float4(0.f,0.f,0.f,0.f);if(last)a.past[id].z=0u;}
+        return;
+    }
+    const float4 g1=e.ground[id+e.n];
+    const float floor=.045f*luma(ambient(s));
+    unsigned root=hashi(unsigned(id)^hashi(s.index*64u+unsigned(sample)+0x812d1a73u)),dice=hashi(root^(spatial?0x989432ddu:0x2d7520a7u));
+    Pool r{0u,0.f,0.f,make_float3(0.f,0.f,0.f)};
+    auto light=[&](int slot){const float4 v=e.light[id+slot*e.n];return make_float3(v.x,v.y,v.z);};
+    float W;
+    if(!spatial){
+        feed(r,e.seed[id],light(0),1.f,1.f,floor,dice);
+        const unsigned seed=e.seed[id+e.n];
+        if(seed){
+            const uint4 o=a.past[e.other[id+e.n]];memcpy(&W,&o.y,4);
+            feed(r,seed,light(1),W,fminf(6.f,float(o.z&255u)),floor,dice);
+        }
+    }else{
+        uint4 o=a.info[id];float4 v=a.value[id];
+        memcpy(&W,&o.y,4);
+        feed(r,o.x,make_float3(v.x,v.y,v.z),W,float(o.z&255u),floor,dice);
+        roll(dice);
+        for(int n=0;n<s.friends&&!s.plain;n++){
+            roll(dice);
+            const unsigned seed=e.seed[id+n*e.n];
+            if(!seed)continue;
+            o=a.info[e.other[id+n*e.n]];memcpy(&W,&o.y,4);
+            feed(r,seed,light(n),W,float(o.z&255u),floor,dice);
+        }
+    }
+    keepPath<spatial>(a,id,r,make_float3(g1.x,g1.y,g1.z),t,floor,sample,last);
 }
 __global__ void developPath(Field f,Shot s,Reservoirs a,float4* out){
     int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
@@ -258,9 +615,9 @@ __global__ void developPath(Field f,Shot s,Reservoirs a,float4* out){
         float4 m=a.sum[id];float w=1.f/fmaxf(1.f,m.w);
         c=make_float3(m.x*w,m.y*w,m.z*w);
         if(!isfinite(c.x+c.y+c.z))c=s.m.low;
-        c=mix(s.m.low,c,expf(-t/s.m.fog));
+        c=mix(haze(s,d),c,expf(-t/s.m.fog));
     }
-    c=c+lampGlow(s,d,t);
+    if(s.air.mist<=0.f)c=c+lampGlow(s,d,t);          // or later, with the fog
     out[id]=make_float4(c.x,c.y,c.z,t);
 }
 // Take the paint out of the light before filtering and put it back afterwards,

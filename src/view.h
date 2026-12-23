@@ -10,7 +10,10 @@ struct SeaQuality {
     int dlss=0;               // 0 off, 1 quality, 2 balanced, 3 performance, 4 DLAA
     bool rr=false;            // Ray Reconstruction, needs path tracing and DLSS
     float clarity=1.f;        // how far you can see into the water
+    bool clouds=false;        // volumetric clouds
+    int mist=0;               // sea fog: 0 off, 1 light, 2 thick
     bool plain=false;         // tests only: no path sharing
+    int friends=0;            // tests only: neighbours to share paths with, 0 picks
     bool raw=false;           // tests only: skip the noise filter
 };
 struct SeaStatus {int w=0,h=0;bool neural=false;std::string problem;};
@@ -37,7 +40,11 @@ struct SeaLook {              // small height maps read back for the camera
     float height(float x,float z)const;       // smooth water level
     float highest(float x,float z,float r)const;
 };
-struct SeaView { SeaLook look; SeaStatus status; void* impl=nullptr; };
+struct SeaView {
+    SeaLook look; SeaStatus status;
+    bool tuned=false;         // Optimization on. Set before viewSurface and viewDraw
+    void* impl=nullptr;
+};
 // Boat, lighthouse and rock. Any may be null.
 SeaModels* modelsCreate(const MeshModel* const model[3]);
 void modelsDestroy(SeaModels*) noexcept;
