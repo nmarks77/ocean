@@ -64,6 +64,13 @@ unsigned packNormal(float3 v){
     auto c=[](float a){return unsigned(int(std::lround(std::clamp(a,-1.f,1.f)*32767.f)))&65535u;};
     return c(x)|(c(y)<<16);
 }
+void bendCorner(const MeshSkin& v,const float* bones,float3& p,unsigned& n){
+    float m[12]={};for(int k=0;k<4;k++)if(v.weight[k])for(int j=0;j<12;j++)m[j]+=bones[12*v.bone[k]+j]*v.weight[k]*(1.f/255.f);
+    float x=float(short(v.n&65535u))/32767.f,y=float(short(v.n>>16))/32767.f,z=1.f-std::fabs(x)-std::fabs(y);
+    if(z<0){float q=(1.f-std::fabs(y))*(x<0?-1.f:1.f);y=(1.f-std::fabs(x))*(y<0?-1.f:1.f);x=q;}
+    p=make_float3(m[0]*v.p.x+m[1]*v.p.y+m[2]*v.p.z+m[3],m[4]*v.p.x+m[5]*v.p.y+m[6]*v.p.z+m[7],m[8]*v.p.x+m[9]*v.p.y+m[10]*v.p.z+m[11]);
+    n=packNormal(make_float3(m[0]*x+m[1]*z+m[2]*y,m[4]*x+m[5]*z+m[6]*y,m[8]*x+m[9]*z+m[10]*y));
+}
 void mips(MeshImage& m){
     // Append smaller and smaller copies. Averages colour in linear light well enough by squaring.
     m.levels=1;size_t from=0;
@@ -96,6 +103,7 @@ struct Builder {
         std::vector<MeshTri> t;std::vector<MeshCorner> c;t.reserve(order.size());c.reserve(order.size());
         for(int i:order){t.push_back(m.tris[i]);c.push_back(m.corners[i]);}
         m.tris.swap(t);m.corners.swap(c);
+        if(m.index.size()==3*order.size()){std::vector<unsigned> q;q.reserve(m.index.size());for(int i:order)q.insert(q.end(),&m.index[3*size_t(i)],&m.index[3*size_t(i)]+3);m.index.swap(q);}
     }
     struct Box {float l[3]={1e30f,1e30f,1e30f},h[3]={-1e30f,-1e30f,-1e30f};
         void add(const float3& a,const float3& b){const float* p=&a.x;const float* q=&b.x;for(int k=0;k<3;k++){l[k]=std::min(l[k],p[k]);h[k]=std::max(h[k],q[k]);}}
@@ -173,10 +181,16 @@ MeshModel meshLoad(const std::wstring& path,DecodeImage decode,int maxSize){
     if(m.mats.empty())m.mats.push_back({{.6f,.6f,.6f},.8f,0,0,-1});
     auto floats=[&](int acc,int comps,std::vector<float>& out){
         const Json& a=g["accessors"][size_t(acc)];size_t n=size_t(a["count"].num());
-        if(acc<0||a["componentType"].idx()!=5126)throw std::runtime_error(name+" has an unexpected vertex format.");
-        Span s=view(a["bufferView"].idx(),size_t(a["byteOffset"].num()));size_t step=s.stride>0?s.stride:comps*4;
-        if(n&&(n-1)*step+comps*4>s.n)throw std::runtime_error(name+" has too little vertex data.");
-        out.resize(n*comps);for(size_t i=0;i<n;i++)std::memcpy(&out[i*comps],s.p+i*step,comps*4);
+        const int kind=a["componentType"].idx(),w=kind==5126?4:kind==5123?2:kind==5121?1:0;const bool share=a["normalized"].num()!=0;
+        if(acc<0||!w)throw std::runtime_error(name+" has an unexpected vertex format.");
+        Span s=view(a["bufferView"].idx(),size_t(a["byteOffset"].num()));size_t step=s.stride>0?s.stride:comps*w;
+        if(n&&(n-1)*step+comps*w>s.n)throw std::runtime_error(name+" has too little vertex data.");
+        out.resize(n*comps);
+        for(size_t i=0;i<n;i++){
+            const uint8_t* q=s.p+i*step;
+            if(w==4)std::memcpy(&out[i*comps],q,comps*4);
+            else for(int k=0;k<comps;k++)out[i*comps+k]=w==2?(q[2*k]+256*q[2*k+1])/(share?65535.f:1.f):q[k]/(share?255.f:1.f);
+        }
     };
     auto walk=[&](auto&& self,int node,const M4& up,int depth)->void{
         const Json& n=g["nodes"][size_t(node)];if(!n||depth>32)return;
@@ -186,11 +200,23 @@ MeshModel meshLoad(const std::wstring& path,DecodeImage decode,int maxSize){
             const Json& me=g["meshes"][size_t(n["mesh"].idx())];const bool physics=n["name"].s.find("Physics")!=std::string::npos,part=!physics&&n["name"].s.rfind("Oar_",0)==0;
             MeshModel* into=&m;
             if(part){m.parts.emplace_back();into=&m.parts.back();into->mats=m.mats;t=M4{};}
+            const bool bends=n.has("skin");
+            if(bends){t=M4{};m.bones.clear();for(const Json& b:g["skins"][size_t(n["skin"].idx())]["joints"].a)m.bones.push_back(g["nodes"][size_t(b.idx())]["name"].s);}
             for(const Json& p:me["primitives"].a){
                 std::vector<float> P,N,U;floats(p["attributes"]["POSITION"].idx(),3,P);
                 if(p["attributes"].has("NORMAL"))floats(p["attributes"]["NORMAL"].idx(),3,N);
                 if(p["attributes"].has("TEXCOORD_0"))floats(p["attributes"]["TEXCOORD_0"].idx(),2,U);
                 const int mat=std::max(0,p["material"].idx());
+                const unsigned first=unsigned(m.skin.size());
+                if(bends){
+                    std::vector<float> B,W;floats(p["attributes"]["JOINTS_0"].idx(),4,B);floats(p["attributes"]["WEIGHTS_0"].idx(),4,W);
+                    const size_t c=P.size()/3;if(N.size()!=P.size()||B.size()!=4*c||W.size()!=4*c)throw std::runtime_error(name+" has a damaged skin.");
+                    for(size_t i=0;i<c;i++){
+                        MeshSkin v;v.p=make_float3(P[3*i]*MeshScale,P[3*i+1]*MeshScale,P[3*i+2]*MeshScale);v.n=packNormal(make_float3(N[3*i],N[3*i+1],N[3*i+2]));
+                        for(int k=0;k<4;k++){if(B[4*i+k]>=m.bones.size())throw std::runtime_error(name+" has a damaged skin.");v.bone[k]=(unsigned char)B[4*i+k];v.weight[k]=(unsigned char)std::lround(255*std::clamp(W[4*i+k],0.f,1.f));}
+                        m.skin.push_back(v);
+                    }
+                }
                 if(!physics&&size_t(mat)<m.mats.size()&&m.mats[mat].glow<0)continue;
                 std::vector<uint32_t> I;
                 if(p.has("indices")){
@@ -210,6 +236,7 @@ MeshModel meshLoad(const std::wstring& path,DecodeImage decode,int maxSize){
                     MeshTri r{v[0],sub(v[1],v[0]),sub(v[2],v[0]),unsigned(std::min<size_t>(mat,m.mats.size()-1))};
                     if(!N.size()){float3 x=make_float3(r.e1.y*r.e2.z-r.e1.z*r.e2.y,r.e1.z*r.e2.x-r.e1.x*r.e2.z,r.e1.x*r.e2.y-r.e1.y*r.e2.x);c.n[0]=c.n[1]=c.n[2]=packNormal(x);}
                     into->tris.push_back(r);into->corners.push_back(c);
+                    if(bends)for(int k=0;k<3;k++)m.index.push_back(first+I[i+k]);
                 }
             }
         }
@@ -217,9 +244,19 @@ MeshModel meshLoad(const std::wstring& path,DecodeImage decode,int maxSize){
     };
     for(const Json& r:g["scenes"][size_t(std::max(0,g["scene"].idx()))]["nodes"].a)walk(walk,r.idx(),M4{},0);
     if(m.tris.empty())throw std::runtime_error(name+" has no visible triangles.");
-    Builder build(m);
+    if(m.skin.empty())Builder build(m);
     for(auto& p:m.parts)if(!p.tris.empty())Builder(static_cast<MeshModel&>(p));
     return m;
+}
+void meshBend(MeshModel& m,const float* bones){
+    std::vector<float3> p(m.skin.size());std::vector<unsigned> n(m.skin.size());
+    for(size_t i=0;i<m.skin.size();i++)bendCorner(m.skin[i],bones,p[i],n[i]);
+    for(size_t t=0;t<m.tris.size();t++){
+        const unsigned* q=&m.index[3*t];
+        m.tris[t].a=p[q[0]];m.tris[t].e1=sub(p[q[1]],p[q[0]]);m.tris[t].e2=sub(p[q[2]],p[q[0]]);
+        for(int k=0;k<3;k++)m.corners[t].n[k]=n[q[k]];
+    }
+    m.nodes.clear();Builder build(m);
 }
 HullShape meshHull(const std::vector<float3>& v,float step){
     if(v.size()<12)throw std::runtime_error("The boat model needs a mesh with Physics in its name.");

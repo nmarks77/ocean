@@ -1,6 +1,6 @@
-// Solid things in the picture: the boat, the lighthouse and its rock. Rays find
+// Solid things in the picture: boat, oars, keeper, lighthouse and rock. Rays find
 // them through a bounding box tree that mesh.cpp builds from the .glb files.
-constexpr int SceneMeshes=5,Aboard=1|8|16;   // boat and both oars
+constexpr int SceneMeshes=6,Man=5,Aboard=1|8|16|32;   // boat, both oars, the old man
 constexpr int MeshImages=4;
 struct SceneMesh {
     const MeshTri* tri;const MeshCorner* corner;const MeshNode* node;const MeshMaterial* mat;
@@ -8,6 +8,7 @@ struct SceneMesh {
     int size[MeshImages];
     float3 o,ax,ay,az;                               // local to world
     float3 o0,ax0,ay0,az0;                           // the same in the last picture
+    const unsigned* index;const float4* was;         // a body that bends: its corners, and where they were in the last picture
     bool on;
 };
 struct Scene {
@@ -67,7 +68,7 @@ template<bool any> DEV bool traceMesh(const SceneMesh& m,unsigned id,float3 o,fl
         n=stack[--top];
     }
 }
-// Optimization: spheres around every model, and around boat with oars and rock
+// Optimization: spheres around every model, and around boat with crew and rock
 // with lighthouse, so that most rays skip them after two short tests.
 struct QuickScene:Scene {float4 ball[SceneMeshes],group[2];static constexpr bool quick=true;};
 // Can this ray touch a sphere before distance far?
@@ -141,7 +142,7 @@ template<class S> DEV bool traceModels(const S& c,float3 from,float3 way,float t
     }
 }
 // Bits of mask choose meshes. best.t is the farthest distance of interest.
-template<bool any,class S> DEV bool traceScene(const S& c,float3 o,float3 d,float t0,Hit& best,int mask=31){
+template<bool any,class S> DEV bool traceScene(const S& c,float3 o,float3 d,float t0,Hit& best,int mask=(1<<SceneMeshes)-1){
     bool found=false;
     if constexpr(S::quick){
         if((mask&Aboard)&&!passes(c.group[0],o,d,best.t))mask&=~Aboard;
@@ -224,7 +225,7 @@ DEV Skin skinSolid(const Field& f,const Shot& s,const Scene& c,const Hit& h,floa
         if(primary&&mixL>.02f){P=lerp4(P,readImage(m.paint[g],size,L+1,u,v),mixL);R=lerp4(R,readImage(m.relief[g],size,L+1,u,v),mixL);}
         k.paint=k.paint*linearise(P);
         // The film look washes colours out. Give the boat its painted green back.
-        if(aboard(which+1)){float g0=dot3(k.paint,make_float3(.21f,.72f,.07f));k.paint=make_float3(fmaxf(0.f,g0+(k.paint.x-g0)*1.55f),fmaxf(0.f,g0+(k.paint.y-g0)*1.55f),fmaxf(0.f,g0+(k.paint.z-g0)*1.55f))*.88f;}
+        if(aboard(which+1)&&which!=Man&&R.z<.5f){float g0=dot3(k.paint,make_float3(.21f,.72f,.07f));k.paint=make_float3(fmaxf(0.f,g0+(k.paint.x-g0)*1.55f),fmaxf(0.f,g0+(k.paint.y-g0)*1.55f),fmaxf(0.f,g0+(k.paint.z-g0)*1.55f))*.88f;}
 k.rough=a.rough*P.w;k.metal=a.metal*R.z;
         if(fabsf(det)>1e-12f){
             float q=1.f/det;
@@ -237,6 +238,17 @@ k.rough=a.rough*P.w;k.metal=a.metal*R.z;
     }
     auto out=[&](float3 q){return unit(m.ax*q.x+m.ay*q.y+m.az*q.z);};
     n=out(n);face=out(face);
+    if(which==Man){
+        // Stretched cloth and bent fingers turn away from the normals they brought
+        // along. The triangle itself knows better which way it looks now.
+        float3 g=make_float3(t.e1.y*t.e2.z-t.e1.z*t.e2.y,t.e1.z*t.e2.x-t.e1.x*t.e2.z,t.e1.x*t.e2.y-t.e1.y*t.e2.x);
+        g=dot3(g,g)>1e-24f?out(g):d*-1.f;
+        if(dot3(g,d)>0.f){g=g*-1.f;face=face*-1.f;n=n*-1.f;}
+        const float off=.5f-dot3(face,g);
+        if(off>0.f){face=unit(face+g*(1.6f*off));n=unit(n+g*(1.6f*off));}
+        const float away=dot3(face,d);
+        if(away>-.02f)face=unit(face-d*(away+.04f));
+    }
     if(dot3(face,d)>0.f){face=face*-1.f;n=n*-1.f;}
     if(dot3(n,d)>-.02f)n=unit(n-d*(dot3(n,d)+.06f));
     k.broad=face;k.n=n;
@@ -249,12 +261,13 @@ k.rough=a.rough*P.w;k.metal=a.metal*R.z;
     }
     if(s.rain.wet>0.f&&k.glow==0.f){
         // Rain soaks what lies open to the sky: darker, and glossy where it lies flat.
-        const float film=s.rain.wet*(.35f+.65f*k.open)*(.38f+.62f*__saturatef(k.broad.y*1.5f));
+        // Wool soaks it up instead.
+        const float film=s.rain.wet*(.35f+.65f*k.open)*(.38f+.62f*__saturatef(k.broad.y*1.5f))*(which==Man?.6f:1.f);
         const float pools=noise(p.x*2.1f+5.f,p.z*2.1f+p.y*1.3f);
         k.paint=k.paint*(1.f-.48f*film);
-        k.rough=mixf(k.rough,.07f+.22f*pools,.88f*film);
+        k.rough=mixf(k.rough,(which==Man?.24f:.07f)+.22f*pools,.88f*film);
         k.n=unit(mix(k.n,k.broad,.45f*film*__saturatef(k.broad.y)));
-        if(primary&&s.rain.amount>0.f&&k.broad.y>.55f&&width<.02f){
+        if(primary&&s.rain.amount>0.f&&k.broad.y>.55f&&width<.02f&&which!=Man){
             // Rings in the water that stands on seats and floor.
             float lost;const float3 r=p-m.o;
             const float2 g=rainRings(s.rain,dot3(r,m.ax)*1.5f+40.f,dot3(r,m.az)*1.5f+40.f,width*1.5f,lost);
@@ -285,9 +298,9 @@ DEV float3 shadeSolid(const Shot& s,const Skin& k,float3 d){
     return k.paint*light*(1.f-k.metal)*(1.f-F)+mirror*(k.paint*k.metal+make_float3(F,F,F)*(1.f-k.metal));
 }
 // How open each corner of a model is to its surroundings. Done once, on loading.
-__global__ void openCorners(Scene c,int which,int mask,MeshCorner* out,int count,int rays){
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i>=count*3)return;
+__global__ void openCorners(Scene c,int which,int mask,MeshCorner* out,int from,int to,int rays){
+    int i=from*3+blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=to*3)return;
     const MeshTri& t=c.m[which].tri[i/3];
     const int k=i%3;
     float3 p=k==0?t.a:k==1?t.a+t.e1:t.a+t.e2,n=openNormal(out[i/3].n[k]);
@@ -296,21 +309,77 @@ __global__ void openCorners(Scene c,int which,int mask,MeshCorner* out,int count
     p=p+(t.a+(t.e1+t.e2)*.33333f-p)*.04f+g*.03f;         // step off the edge
     float3 b=fabsf(n.y)<.9f?make_float3(0.f,1.f,0.f):make_float3(1.f,0.f,0.f);
     float3 u=unit(make_float3(b.y*n.z-b.z*n.y,b.z*n.x-b.x*n.z,b.x*n.y-b.y*n.x)),v=make_float3(n.y*u.z-n.z*u.y,n.z*u.x-n.x*u.z,n.x*u.y-n.y*u.x);
-    const float reach=which==0?12.f:which<3?34.f:3.f;
-    float sum=0.f;
+    const float reach=which==0?12.f:which<3?34.f:which==Man?5.f:3.f;
+    float sum=0.f,count=0.f;
     for(int q=0;q<rays;q++){
         float a=q*2.3999632f,r=(q+.5f)/rays,m=sqrtf(r);
         float3 d=unit(u*(m*cosf(a))+v*(m*sinf(a))+n*sqrtf(1.f-r));
         Hit h=noHit(reach);
         traceScene<false>(c,p,d,.01f,h,mask);
-        sum+=h.id?.5f*h.t/reach:1.f;
+        if(which==Man&&hitMesh(h)==Man){
+            // Seen from behind: this spot is stuck in a sleeve or a finger right now. It won't be for long.
+            const MeshTri& o=c.m[Man].tri[h.id&0xfffffffu];
+            if(dot3(make_float3(o.e1.y*o.e2.z-o.e1.z*o.e2.y,o.e1.z*o.e2.x-o.e1.x*o.e2.z,o.e1.x*o.e2.y-o.e1.y*o.e2.x),d)>0.f)continue;
+        }
+        sum+=h.id?.5f*h.t/reach:1.f;count+=1.f;
     }
-    out[i/3].open[k]=(unsigned char)__float2int_rn(255.f*sum/rays);
+    out[i/3].open[k]=(unsigned char)__float2int_rn(255.f*fmaxf(which==Man?.25f:0.f,count<.15f*rays?.55f:sum/count));
 }
 // Where this spot of a solid was one picture ago.
-DEV float3 wasAt(const Scene& c,int which,float3 p){
+DEV float3 wasAt(const Scene& c,const Hit& h,float3 p){
+    const int which=hitMesh(h);
     if(which!=0&&which<3)return p;                   // sky, water and land stand still here
     const SceneMesh& m=c.m[which];
     float3 r=p-m.o;
-    return m.o0+m.ax0*dot3(r,m.ax)+m.ay0*dot3(r,m.ay)+m.az0*dot3(r,m.az);
+    r=make_float3(dot3(r,m.ax),dot3(r,m.ay),dot3(r,m.az));
+    if(m.was){
+        const unsigned i=h.id&0xfffffffu;const MeshTri& t=m.tri[i];const unsigned* q=m.index+3*size_t(i);
+        const float4 a=m.was[q[0]],b=m.was[q[1]],g=m.was[q[2]];const float w=1.f-h.u-h.v;
+        r=r+make_float3(a.x*w+b.x*h.u+g.x*h.v,a.y*w+b.y*h.u+g.y*h.v,a.z*w+b.z*h.u+g.z*h.v)-(t.a+t.e1*h.u+t.e2*h.v);
+    }
+    return m.o0+m.ax0*r.x+m.ay0*r.y+m.az0*r.z;
+}
+// The old man. His skin follows his bones, then the tree of boxes around him
+// closes up again from the leaves to the root. Its layout never changes.
+struct Skeleton {float m[49*12];};
+DEV unsigned foldNormal(float3 v){
+    const float l=fabsf(v.x)+fabsf(v.y)+fabsf(v.z);
+    if(!(l>0.f))return 0u;
+    float x=v.x/l,y=v.z/l;
+    if(v.y<0.f){float q=(1.f-fabsf(y))*(x<0?-1.f:1.f);y=(1.f-fabsf(x))*(y<0?-1.f:1.f);x=q;}
+    return (unsigned(__float2int_rn(x*32767.f))&65535u)|((unsigned(__float2int_rn(y*32767.f))&65535u)<<16);
+}
+__global__ void bendSkin(Skeleton b,const MeshSkin* skin,float4* at,unsigned* normal,int count){
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count)return;
+    const MeshSkin v=skin[i];
+    float m[12];
+    for(int j=0;j<12;j++)m[j]=0.f;
+    for(int k=0;k<4;k++)if(v.weight[k]){const float w=v.weight[k]*(1.f/255.f);const int o=12*v.bone[k];for(int j=0;j<12;j++)m[j]+=b.m[o+j]*w;}
+    const float3 p=v.p,n=openNormal(v.n);
+    at[i]=make_float4(m[0]*p.x+m[1]*p.y+m[2]*p.z+m[3],m[4]*p.x+m[5]*p.y+m[6]*p.z+m[7],m[8]*p.x+m[9]*p.y+m[10]*p.z+m[11],0.f);
+    normal[i]=foldNormal(make_float3(m[0]*n.x+m[1]*n.y+m[2]*n.z,m[4]*n.x+m[5]*n.y+m[6]*n.z,m[8]*n.x+m[9]*n.y+m[10]*n.z));
+}
+__global__ void bendTriangles(const unsigned* index,const float4* at,const unsigned* normal,MeshTri* tri,MeshCorner* corner,int count){
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count)return;
+    const unsigned a=index[3*i],b=index[3*i+1],c=index[3*i+2];
+    const float4 A=at[a],B=at[b],C=at[c];
+    MeshTri& t=tri[i];
+    t.a=make_float3(A.x,A.y,A.z);t.e1=make_float3(B.x-A.x,B.y-A.y,B.z-A.z);t.e2=make_float3(C.x-A.x,C.y-A.y,C.z-A.z);
+    corner[i].n[0]=normal[a];corner[i].n[1]=normal[b];corner[i].n[2]=normal[c];
+}
+__global__ void closeBoxes(const int* order,int count,const MeshTri* tri,MeshNode* node){
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count)return;
+    MeshNode& n=node[order[i]];
+    float3 lo=make_float3(1e30f,1e30f,1e30f),hi=make_float3(-1e30f,-1e30f,-1e30f);
+    auto take=[&](float x0,float y0,float z0,float x1,float y1,float z1){
+        lo=make_float3(fminf(lo.x,x0),fminf(lo.y,y0),fminf(lo.z,z0));hi=make_float3(fmaxf(hi.x,x1),fmaxf(hi.y,y1),fmaxf(hi.z,z1));};
+    if(n.count)for(int k=n.left;k<n.left+n.count;k++){
+        const MeshTri t=tri[k];
+        const float3 b=t.a+t.e1,c=t.a+t.e2;
+        take(t.a.x,t.a.y,t.a.z,t.a.x,t.a.y,t.a.z);take(b.x,b.y,b.z,b.x,b.y,b.z);take(c.x,c.y,c.z,c.x,c.y,c.z);
+    }else for(int k=0;k<2;k++){const MeshNode q=node[n.left+k];take(q.lo[0],q.lo[1],q.lo[2],q.hi[0],q.hi[1],q.hi[2]);}
+    n.lo[0]=lo.x;n.lo[1]=lo.y;n.lo[2]=lo.z;n.hi[0]=hi.x;n.hi[1]=hi.y;n.hi[2]=hi.z;
 }

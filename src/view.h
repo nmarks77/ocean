@@ -29,10 +29,11 @@ struct SeaFrame {
     unsigned index=0;
     SeaQuality look;
     float delta=1.f/60;       // seconds of water since the last picture
-    const SeaModels* models=nullptr;
+    SeaModels* models=nullptr;
     SeaPose boat,boat0,land;  // boat0: in the last picture
     SeaPose oar[2],oar0[2];
     const Sea* zone=nullptr;  // fine water around the boat
+    const float* keeper=nullptr;   // the old man's bones, see keeper.h
     float3 lamp{};            // where the light is, if there is land
     int still=0;              // pictures since anything last moved
 };
@@ -48,7 +49,7 @@ struct SeaView {
     void* impl=nullptr;
 };
 // Boat, lighthouse and rock. Any may be null.
-SeaModels* modelsCreate(const MeshModel* const model[3]);
+SeaModels* modelsCreate(const MeshModel* const model[4]);   // boat, lighthouse, rock and, if he is there, the old man
 void modelsDestroy(SeaModels*) noexcept;
 std::size_t modelsBytes(const SeaModels*);
 void viewCreate(SeaView& v,int R);

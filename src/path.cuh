@@ -252,7 +252,7 @@ __global__ void resample(Field f,Shot s,Scene c,Flow flow,Reservoirs a,int sampl
         unsigned key=hashi(root^0x1a75fb47u);
         feed(r,key,tracePath<lamp>(f,s,c,k,d,key),1.f,1.f,floor,dice);
         float x,y,dist;
-        if(!s.plain&&!s.reset&&last&&project(s,k.solid?wasAt(c,k.solid-1,p):p-waterSpeed(f,flow,p,k.broad)*s.delta,x,y,dist)){
+        if(!s.plain&&!s.reset&&last&&project(s,k.solid?wasAt(c,first,p):p-waterSpeed(f,flow,p,k.broad)*s.delta,x,y,dist)){
             int i=int(floorf(x-s.jx0)),j=int(floorf(y-s.jy0));
             if(i>=0&&j>=0&&i<s.w&&j<s.h){
                 int q=i+j*s.w;
@@ -328,7 +328,7 @@ __global__ void plan(Field f,Shot s,Scene c,Flow flow,Reservoirs a,Errands e,int
     if(!spatial){
         seed[0]=max(1u,hashi(root^0x1a75fb47u));
         float x,y,dist;
-        if(s.plain||s.reset||sample+1!=s.spp||!project(s,solid?wasAt(c,solid-1,p):p-waterSpeed(f,flow,p,broad)*s.delta,x,y,dist))return;
+        if(s.plain||s.reset||sample+1!=s.spp||!project(s,solid?wasAt(c,a.hit[id],p):p-waterSpeed(f,flow,p,broad)*s.delta,x,y,dist))return;
         int i=int(floorf(x-s.jx0)),j=int(floorf(y-s.jy0));
         if(i<0||j<0||i>=s.w||j>=s.h)return;
         int q=i+j*s.w;

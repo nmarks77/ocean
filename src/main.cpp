@@ -23,6 +23,7 @@ namespace Gdiplus {using std::min;using std::max;}   // its headers expect the o
 #include <vector>
 #include "sea.h"
 #include "boat.h"
+#include "keeper.h"
 #include "view.h"
 #include "timing.h"
 
@@ -42,9 +43,9 @@ struct Options {
     float yaw=3.36f,pitch=-.12f,height0=4.8f;
     wstring report,shot;
     SeaQuality look;
-    int view=0,fine=8;bool boat=true;float range=34.f,row=0,turn=0;      // 0 follow, 1 aboard, 2 free
+    int view=0,fine=8;bool boat=true,man=true;float range=34.f,row=0,turn=0;      // 0 follow, 1 in the stern, 2 through his eyes, 3 free
 };
-static const wchar_t* viewNames[]={L"Following the boat",L"Aboard",L"Free camera"};
+static const wchar_t* viewNames[]={L"Following the boat",L"Aboard",L"Through his eyes",L"Free camera"};
 static const wchar_t* mistNames[]={L"Fog off",L"Light fog",L"Thick fog"};
 static const wchar_t* rainNames[]={L"Rain off",L"Light rain",L"Downpour"};
 static const wchar_t* moonNames[]={L"Moon off",L"Moon",L"Big moon"};
@@ -92,7 +93,7 @@ class App {
     double physicsMs=0,drawMs=0;
     wstring note;double noteUntil=0;
     int still=0;
-    Boat boat;SeaModels* models=nullptr;SeaPose boatWas,land;float3 lampSpot{};
+    Boat boat;Keeper keeper;SeaModels* models=nullptr;SeaPose boatWas,land;float3 lampSpot{};
     double landX=0,landZ=0,seenX=0,seenY=20,seenZ=0;     // lighthouse, smoothed boat position
     float range=26.f,aYaw=0,aPitch=-.16f;                 // follow distance, looking around aboard
 public:
@@ -182,7 +183,7 @@ public:
         case WM_LBUTTONDOWN:dragging=true;grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};SetCapture(hw);return 0;
         case WM_LBUTTONUP:dragging=false;ReleaseCapture();return 0;
         case WM_MOUSEMOVE:if(dragging){
-            if(opt.view==1&&boat.ready){aYaw-=(GET_X_LPARAM(b)-grab.x)*.0032f;aPitch=std::clamp(aPitch+(GET_Y_LPARAM(b)-grab.y)*.0032f,-1.3f,1.f);grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};return 0;}
+            if((opt.view==1||opt.view==2)&&boat.ready){aYaw-=(GET_X_LPARAM(b)-grab.x)*.0032f;aPitch=std::clamp(aPitch+(GET_Y_LPARAM(b)-grab.y)*.0032f,-1.3f,1.f);grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};return 0;}
             yaw+=(GET_X_LPARAM(b)-grab.x)*-.0032f;pitch=std::clamp(pitch+(GET_Y_LPARAM(b)-grab.y)*.0032f,-1.35f,1.0f);
             grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};}return 0;
         case WM_MOUSEWHEEL:if(opt.view==0&&boat.ready){range=std::clamp(range*std::pow(1.12f,-GET_WHEEL_DELTA_WPARAM(a)/120.f),9.f,120.f);return 0;}
@@ -200,7 +201,7 @@ public:
                 case 'T':if(boat.ready){launch();say(L"Boat dropped");}break;
                 case 'F':if(boat.ready){fineWater(opt.fine==0?6:opt.fine==6?8:opt.fine==8?10:0);look(fineName());}break;
                 case 'O':optimize(!opt.tuned);look(opt.tuned?L"Optimization on":L"Optimization off");break;
-                case 'C':if(boat.ready){opt.view=(opt.view+1)%3;fresh=true;say(viewNames[opt.view]);}break;
+                case 'C':if(boat.ready){opt.view=(opt.view+1)%4;if(opt.view==2&&!keeper.ready)opt.view=3;aYaw=0;fresh=true;say(viewNames[opt.view]);}break;
                 case 'L':opt.hour=(opt.hour+1)%3;say(hours[opt.hour]);break;
                 case 'K':opt.look.clouds=!opt.look.clouds;look(opt.look.clouds?L"Clouds on":L"Clouds off");break;
                 case 'G':opt.look.mist=(opt.look.mist+1)%3;look(mistNames[opt.look.mist]);break;
@@ -245,24 +246,26 @@ public:
         else{ShowWindow(hwnd,SW_SHOW);splash();}
         loadModels();quality(opt.quality);if(boat.ready)launch(true);note.clear();
     }
-    // The three models sit next to the app, so a new export from Blender only
-    // needs to be copied over them.
+    // The models sit next to the app, so a new export from Blender only needs to
+    // be copied over them.
     void loadModels(){
         if(!opt.boat)return;
         wchar_t self[MAX_PATH]{};GetModuleFileNameW(nullptr,self,MAX_PATH);
         fs::path dir=fs::path(self).parent_path()/L"models";
         const MeshModel b=meshLoad((dir/L"Rowboat.glb").wstring(),decodePicture,4096),l=meshLoad((dir/L"Lighthouse.glb").wstring(),decodePicture,2048),
                         k=meshLoad((dir/L"Island.glb").wstring(),decodePicture,2048);
-        const MeshModel* all[3]={&b,&l,&k};models=modelsCreate(all);
+        MeshModel man;boat.load(b);
+        if(opt.man){man=meshLoad((dir/L"OldMan.glb").wstring(),decodePicture,4096);keeper.load(man,boat);meshBend(man,keeper.bones);}
+        const MeshModel* all[4]={&b,&l,&k,opt.man?&man:nullptr};models=modelsCreate(all);
         const float3* p=l.spot("Lamp_Centre");if(!p)throw std::runtime_error("Lighthouse.glb has no Lamp_Centre marker.");
-        lampSpot=*p;boat.load(b);
+        lampSpot=*p;
         land.on=true;landX=camX-290*.96;landZ=camZ-290*.28;
         // The door looks towards the open sea where you start.
         land.az=make_float3(.891f,0,.454f);land.ax=make_float3(land.az.z,0,-land.az.x);
     }
     void launch(bool first=false){
         double x=boat.x,z=boat.z;
-        if(first){x=camX;z=camZ;}else if(opt.view==2){x=camX+std::cos(yaw)*20;z=camZ+std::sin(yaw)*20;}
+        if(first){x=camX;z=camZ;}else if(opt.view==3){x=camX+std::cos(yaw)*20;z=camZ+std::sin(yaw)*20;}
         float a=float(x-SeaL*std::floor(x/SeaL)),b=float(z-SeaL*std::floor(z/SeaL));
         boat.drop(x,view.look.highest(a,b,6.f)+(first?2.2f:4.5f),z,2.75f);
         if(first){seenX=boat.x;seenY=boat.y;seenZ=boat.z;}
@@ -332,12 +335,12 @@ public:
         dirtyHud=false;
     }
     void moveCamera(float t){
-        if(boat.ready&&opt.view<2){
+        if(boat.ready&&opt.view<3){
             // Trail the boat smoothly, over the wave tops.
             float k=1.f-std::exp(-t*7.f);if(fresh)k=1;
             seenX+=(boat.x-seenX)*k;seenY+=(boat.y-seenY)*(1.f-std::exp(-t*(fresh?1e3f:3.f)));seenZ+=(boat.z-seenZ)*k;
             keepNear();
-            if(opt.view==1){camX=boat.x;camZ=boat.z;eyeY=float(boat.y);return;}
+            if(opt.view>0){camX=boat.x;camZ=boat.z;eyeY=float(boat.y);return;}
             camX=seenX-std::cos(yaw)*std::cos(pitch)*range;camZ=seenZ-std::sin(yaw)*std::cos(pitch)*range;
             float x=float(camX-SeaL*std::floor(camX/SeaL)),z=float(camZ-SeaL*std::floor(camZ/SeaL));
             float want=float(seenY)+2.6f-std::sin(pitch)*range+range*.20f,floor=view.look.highest(x,z,3.f)+1.2f;
@@ -363,7 +366,7 @@ public:
     // lighthouse on the horizon: it gives way before you reach it.
     void keepNear(){
         constexpr double lap=SeaL*64;
-        const bool on=boat.ready&&opt.view<2;
+        const bool on=boat.ready&&opt.view<3;
         double x=on?boat.x:camX,z=on?boat.z:camZ,mx=-lap*std::floor(x/lap),mz=-lap*std::floor(z/lap);
         if(std::abs(mx)>1||std::abs(mz)>1){camX+=mx;camZ+=mz;boat.x+=mx;boat.z+=mz;seenX+=mx;seenZ+=mz;landX+=mx;landZ+=mz;fresh=true;x+=mx;z+=mz;}
         double dx=landX-x,dz=landZ-z,d=std::sqrt(dx*dx+dz*dz),want=std::clamp(d,235.,330.);
@@ -371,16 +374,17 @@ public:
     }
     SeaCamera camera()const{
         SeaCamera c;
-        if(boat.ready&&opt.view==1){
-            // Seated. The head follows about half of the rolling.
+        if(boat.ready&&(opt.view==1||opt.view==2)){
+            // Seated, across from the old man or in his place. The head follows about half of the rolling.
             SeaPose p=pose();auto unit=[](float3 v){float l=1.f/std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);return make_float3(v.x*l,v.y*l,v.z*l);};
             auto cross=[](float3 a,float3 b){return make_float3(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x);};
             float3 up=unit(make_float3(p.ay.x*.5f,.5f+p.ay.y*.5f+1e-3f,p.ay.z*.5f)),fw=p.ax,side=unit(cross(fw,up));fw=cross(up,side);
-            float ca=std::cos(aYaw),sa=std::sin(aYaw),cb=std::cos(aPitch),sb=std::sin(aPitch);
+            const bool his=opt.view==2&&keeper.ready;               // he looks astern
+            float ca=std::cos(aYaw+(his?3.14159265f:0.f)),sa=std::sin(aYaw+(his?3.14159265f:0.f)),cb=std::cos(aPitch),sb=std::sin(aPitch);
             float3 g=make_float3(fw.x*ca+side.x*sa,fw.y*ca+side.y*sa,fw.z*ca+side.z*sa),s=make_float3(side.x*ca-fw.x*sa,side.y*ca-fw.y*sa,side.z*ca-fw.z*sa);
             float3 look=make_float3(g.x*cb+up.x*sb,g.y*cb+up.y*sb,g.z*cb+up.z*sb),u=cross(s,look);
-            const float3 q=make_float3(-3.6f,5.6f,0.f);
-            float3 e=make_float3(p.o.x+p.ax.x*q.x+p.ay.x*q.y,p.o.y+p.ax.y*q.x+p.ay.y*q.y,p.o.z+p.ax.z*q.x+p.ay.z*q.y);
+            const float3 q=his?keeper.eye:keeper.ready?make_float3(-7.f,5.5f,0.f):make_float3(-3.6f,5.6f,0.f);
+            float3 e=make_float3(p.o.x+p.ax.x*q.x+p.ay.x*q.y+p.az.x*q.z,p.o.y+p.ax.y*q.x+p.ay.y*q.y+p.az.y*q.z,p.o.z+p.ax.z*q.x+p.ay.z*q.y+p.az.z*q.z);
             c.eye[0]=e.x;c.eye[1]=e.y;c.eye[2]=e.z;
             const float3* from[]={&look,&s,&u};float* to[]={c.fwd,c.right,c.up};for(int i=0;i<3;i++){to[i][0]=from[i]->x;to[i][1]=from[i]->y;to[i][2]=from[i]->z;}
             c.focus=.62f*std::max(float(w),h*1.6f);return c;
@@ -416,7 +420,7 @@ public:
             // The forcing changes over a few seconds, like a squall arriving.
             storm+=(moods[opt.mood].storm-storm)*(1.f-std::exp(-wall*.8f));seaStorm(sea,storm);
             if(boat.ready){
-                const bool hands=opt.view<2;
+                const bool hands=opt.view<3;
                 float ahead=hands?float(key['W'])-float(key['S']):0.f,turn=hands?float(key['D'])-float(key['A']):0.f;
                 boat.row(ahead+opt.row,turn+opt.turn);
                 auto level=[this](double x,double z){return view.look.height(float(x-SeaL*std::floor(x/SeaL)),float(z-SeaL*std::floor(z/SeaL)));};
@@ -425,11 +429,12 @@ public:
             viewSurface(view,sea,zone.impl?&zone:nullptr);clock+=wall;
             if(clock>7200.f)clock=0;
         }
+        if(keeper.ready)keeper.update(boat,step?wall:0.f,opt.view==2);
         moveCamera(wall);
         if(timed){cudaDeviceSynchronize();physicsMs=(now()-a)*1000;a=now();}
         SeaFrame f;f.w=w;f.h=h;f.cam=camera();f.prev=fresh?f.cam:last;f.time=clock;f.storm=storm;f.hour=hour;f.reset=fresh;f.index=frame++;
         if(models){
-            f.models=models;f.boat=pose();f.boat0=fresh?f.boat:boatWas;boatWas=f.boat;f.zone=zone.impl?&zone:nullptr;
+            f.models=models;f.boat=pose();f.boat0=fresh?f.boat:boatWas;boatWas=f.boat;f.zone=zone.impl?&zone:nullptr;f.keeper=keeper.ready?keeper.bones:nullptr;
             for(int k=0;k<2;k++){f.oar[k]=oarPose(k);f.oar0[k]=fresh?f.oar[k]:oarWas[k];oarWas[k]=f.oar[k];}
             land.o=make_float3(float(landX),SeaDepth+19.6f,float(landZ));f.land=land;
             f.lamp=make_float3(land.o.x+land.ax.x*lampSpot.x+land.az.x*lampSpot.z,land.o.y+lampSpot.y,land.o.z+land.ax.z*lampSpot.x+land.az.z*lampSpot.z);
@@ -491,7 +496,7 @@ public:
         double mean=0;for(double a:all)mean+=a;mean/=all.size();
         auto h0=seaHealth(sea);
         cudaDeviceProp d{};cudaGetDeviceProperties(&d,0);
-        log<<"Ocean 1.8    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
+        log<<"Ocean 1.9    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
            <<fs::path(describe(opt.look,view.status)).string()<<"\n"<<"Optimization "<<(opt.tuned?"on":"off")<<"\n"
            <<sea.count<<" particles    "<<(seaBytes(sea)+seaBytes(zone)+viewBytes(view)+modelsBytes(models))/1048576.<<" MiB\n"
            <<"Mean ms    water and surface "<<physics/opt.frames<<"    drawing "<<draw/opt.frames<<"    frame "<<mean<<"    p95 "<<all[size_t(all.size()*.95)]<<"\n"
@@ -517,7 +522,7 @@ public:
             log<<what<<"    invalid "<<a.invalid<<" outside "<<a.outside<<" mean height "<<a.y<<" peak "<<a.peak<<" spray "<<a.spray<<std::endl;
             if(a.invalid||a.outside||a.y<5||a.y>8)throw std::runtime_error(std::string("Check failed: ")+what);
         };
-        const int startView=opt.view;opt.view=2;
+        const int startView=opt.view;opt.view=3;
         for(int m=0;m<5;m++){opt.hour=m%3;mood(m);for(int i=0;i<90;i++)show(tick(i%7?1.f/60:1.f/40,false));verify("mood");}
         for(int q=1;q<=4;q++){quality(q);for(int i=0;i<40;i++)show(tick(1.f/60,false));verify("quality");}
         quality(3);restart();show(tick(1.f/60,false));verify("reset");
@@ -674,7 +679,7 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
             else if(k==L"--yaw")o.yaw=std::stof(next());
             else if(k==L"--pitch")o.pitch=std::stof(next());
             else if(k==L"--lift")o.height0=std::stof(next());
-            else if(k==L"--view")o.view=std::clamp(std::stoi(next()),0,2);
+            else if(k==L"--view")o.view=std::clamp(std::stoi(next()),0,3);
             else if(k==L"--row")o.row=std::stof(next());
             else if(k==L"--turn")o.turn=std::stof(next());
             else if(k==L"--fine"){o.fine=std::stoi(next());if(o.fine!=0&&o.fine!=6&&o.fine!=8&&o.fine!=10)throw std::runtime_error("--fine takes 0, 6, 8 or 10");}
@@ -686,6 +691,7 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
             else if(k==L"--friends")o.look.friends=std::clamp(std::stoi(next()),0,2);
             else if(k==L"--profile")o.profile=true;
             else if(k==L"--no-boat")o.boat=false;
+            else if(k==L"--no-man")o.man=false;
             else if(k==L"--range")o.range=std::stof(next());
             else if(k==L"--path"){o.look.path=true;o.look.rr=false;}
             else if(k==L"--fast"){o.look.path=false;o.look.dlss=0;o.look.rr=false;}

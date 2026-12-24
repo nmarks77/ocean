@@ -581,7 +581,7 @@ __global__ void neuralGuides(Field f,Shot s,Scene scene,Flow flow,NeuralIO io,co
             kd=mix(k.paint*((1.f-k.metal)*(1.f-e)),make_float3(.86f,.90f,.91f),cover);
             if(k.glow>0.f)kd=make_float3(1.f,1.f,1.f);
             ks=(e*(1.f-k.metal)+k.metal*luma(k.paint))*(1.f-cover);rough=k.rough;
-            move=p-wasAt(scene,k.solid-1,p);
+            move=p-wasAt(scene,h,p);
         }else move=waterSpeed(f,flow,p,k.broad)*s.delta;
         z=fmaxf(.1f,t*dot3(d,s.fwd));
         if(rr){
@@ -635,7 +635,7 @@ __global__ void resolveSea(Shot s,Scene scene,const Hit* hits,const float4* imag
     float t=image[id].w;
     if(!s.reset){
         float3 a=s.eye+rayOf(s,px+.5f,py+.5f)*t;
-        a=wasAt(scene,hitMesh(hits[id]),a);
+        a=wasAt(scene,hits[id],a);
         a=a-s.eye0;
         float z=dot3(a,s.fwd0);
         if(z>.01f){
@@ -825,7 +825,13 @@ template<class T> void alloc(size_t& total,T*& p,size_t n,const char* label){
 float3 vec(const float* a){return make_float3(a[0],a[1],a[2]);}
 }
 
-struct SeaModels {SceneMesh m[SceneMeshes]{};float4 ball[SceneMeshes]{};std::vector<void*> all;size_t bytes=0;};
+// The body that bends. at: its corners in this picture and in the last one.
+struct Body {
+    MeshSkin* skin=nullptr;unsigned *index=nullptr,*normal=nullptr;float4* at[2]{};int* order=nullptr;
+    std::vector<int> steps;                          // how many boxes of order close together, leaves first
+    int corners=0,triangles=0,now=0;bool fresh=true;Skeleton last{};
+};
+struct SeaModels {SceneMesh m[SceneMeshes]{};float4 ball[SceneMeshes]{};std::vector<void*> all;size_t bytes=0;Body body;};
 void viewCreate(SeaView& v,int R){
     viewDestroy(v);
     State* s=new State;v.impl=s;
@@ -856,10 +862,22 @@ void viewCreate(SeaView& v,int R){
 #endif
     }catch(...){viewDestroy(v);throw;}
 }
-SeaModels* modelsCreate(const MeshModel* const given[3]){
+// Brings the old man into his new pose. Returns where his corners were before.
+static const float4* bend(SeaModels& k,const float* bones,bool reset){
+    Body& b=k.body;const SceneMesh& m=k.m[Man];
+    Skeleton s;std::memcpy(&s,bones,sizeof s);
+    if(!b.fresh&&!std::memcmp(&s,&b.last,sizeof s))return b.at[b.now];       // he did not move
+    b.now^=1;b.last=s;
+    bendSkin<<<blocks(b.corners),NT>>>(s,b.skin,b.at[b.now],b.normal,b.corners);
+    bendTriangles<<<blocks(b.triangles),NT>>>(b.index,b.at[b.now],b.normal,const_cast<MeshTri*>(m.tri),const_cast<MeshCorner*>(m.corner),b.triangles);
+    int from=0;for(int n:b.steps){closeBoxes<<<blocks(n),NT>>>(b.order+from,n,m.tri,const_cast<MeshNode*>(m.node));from+=n;}
+    const bool first=b.fresh;b.fresh=false;
+    return b.at[first||reset?b.now:b.now^1];
+}
+SeaModels* modelsCreate(const MeshModel* const given[4]){
     auto* k=new SeaModels;
     try{
-        const MeshModel* model[SceneMeshes]={given[0],given[1],given[2]};
+        const MeshModel* model[SceneMeshes]={given[0],given[1],given[2]};model[Man]=given[3];
         if(given[0])for(size_t i=0;i<given[0]->parts.size()&&i<2;i++)model[3+i]=&given[0]->parts[i];
         for(int i=0;i<SceneMeshes;i++){
             if(!model[i])continue;
@@ -880,7 +898,25 @@ SeaModels* modelsCreate(const MeshModel* const given[3]){
             };
             send(m.tri,a.tris,"model triangles");send(m.corner,a.corners,"model corners");send(m.node,a.nodes,"model tree");send(m.mat,a.mats,"model materials");
             for(size_t j=0;j<a.images.size();j++){m.size[j]=a.images[j].size;send(m.paint[j],a.images[j].paint,"model paint");send(m.relief[j],a.images[j].relief,"model relief");}
-            if(i>2)for(int j=0;j<MeshImages;j++){m.size[j]=k->m[0].size[j];m.paint[j]=k->m[0].paint[j];m.relief[j]=k->m[0].relief[j];}   // oars share the boat's textures
+            if(i==3||i==4)for(int j=0;j<MeshImages;j++){m.size[j]=k->m[0].size[j];m.paint[j]=k->m[0].paint[j];m.relief[j]=k->m[0].relief[j];}   // oars share the boat's textures
+        }
+        if(model[Man]){
+            const MeshModel& a=*model[Man];Body& b=k->body;
+            if(a.skin.empty()||a.bones.size()!=sizeof(Skeleton)/48)throw std::runtime_error("The old man has no skeleton.");
+            b.corners=int(a.skin.size());b.triangles=int(a.tris.size());
+            // Children come after their parents, so one pass backwards finds how long each box has to wait.
+            const int n=int(a.nodes.size());std::vector<int> wait(n,0),order;int most=0;
+            for(int i=n-1;i>=0;i--){const MeshNode& q=a.nodes[i];if(!q.count)wait[i]=1+std::max(wait[q.left],wait[q.left+1]);most=std::max(most,wait[i]);}
+            b.steps.assign(most+1,0);for(int w:wait)b.steps[w]++;
+            std::vector<int> from(most+2,0);for(int i=0;i<=most;i++)from[i+1]=from[i]+b.steps[i];
+            order.resize(n);for(int i=0;i<n;i++)order[from[wait[i]]++]=i;
+            auto keep=[&](auto*& p,size_t count,const char* what){alloc(k->bytes,p,count,what);k->all.push_back(p);};
+            keep(b.skin,a.skin.size(),"skin");keep(b.index,a.index.size(),"skin corners");keep(b.order,order.size(),"skin tree");keep(b.normal,a.skin.size(),"skin normals");
+            for(auto*& p:b.at)keep(p,a.skin.size(),"skin places");
+            check(cudaMemcpy(b.skin,a.skin.data(),a.skin.size()*sizeof(MeshSkin),cudaMemcpyHostToDevice),"skin");
+            check(cudaMemcpy(b.index,a.index.data(),a.index.size()*4,cudaMemcpyHostToDevice),"skin corners");
+            check(cudaMemcpy(b.order,order.data(),order.size()*4,cudaMemcpyHostToDevice),"skin tree");
+            k->ball[Man].w+=.7f;                                                  // room to lean and reach
         }
         // Corners know how much sky they see. The lighthouse and its rock shade each other.
         Scene c{};
@@ -892,7 +928,10 @@ SeaModels* modelsCreate(const MeshModel* const given[3]){
 #endif
         for(int i=0;i<SceneMeshes;i++)if(model[i]){
             const int n=int(model[i]->tris.size());
-            openCorners<<<blocks(n*3),NT>>>(c,i,i==0?1:i<3?6:1<<i,const_cast<MeshCorner*>(k->m[i].corner),n,rays);
+            for(int from=0;from<n;from+=65536){                                   // in portions, so that Windows does not lose its patience
+                const int to=std::min(n,from+65536);
+                openCorners<<<blocks((to-from)*3),NT>>>(c,i,i==0?1:i<3?6:i==Man?1|1<<Man:1<<i,const_cast<MeshCorner*>(k->m[i].corner),from,to,rays);
+            }
         }
         check(cudaGetLastError(),"model shading");check(cudaDeviceSynchronize(),"model shading");
     }catch(...){modelsDestroy(k);throw;}
@@ -1192,14 +1231,16 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
     const dim3 b(8,8,1),g((w+7)/8,(h+7)/8,1);
     Scene scene{};
     if(r.models){
-        const auto* k=r.models;
-        const SeaPose* pose[]={&r.boat,&r.land,&r.land,&r.oar[0],&r.oar[1]};
-        const SeaPose* was[]={&r.boat0,&r.land,&r.land,&r.oar0[0],&r.oar0[1]};
+        auto* k=r.models;
+        const SeaPose* pose[]={&r.boat,&r.land,&r.land,&r.oar[0],&r.oar[1],&r.boat};   // the old man's skin already sits in the boat
+        const SeaPose* was[]={&r.boat0,&r.land,&r.land,&r.oar0[0],&r.oar0[1],&r.boat0};
         for(int i=0;i<SceneMeshes;i++){
             scene.m[i]=k->m[i];scene.m[i].on=k->m[i].node&&pose[i]->on;
             scene.m[i].o=pose[i]->o;scene.m[i].ax=pose[i]->ax;scene.m[i].ay=pose[i]->ay;scene.m[i].az=pose[i]->az;
             scene.m[i].o0=was[i]->o;scene.m[i].ax0=was[i]->ax;scene.m[i].ay0=was[i]->ay;scene.m[i].az0=was[i]->az;
         }
+        if(!r.keeper)scene.m[Man].on=false;
+        if(scene.m[Man].on){scene.m[Man].index=k->body.index;scene.m[Man].was=bend(*k,r.keeper,r.reset);stages.mark("draw  old man");}
         scene.hull=sea.hull;scene.hull.on=sea.hull.on&&r.boat.on;
         const float3 q=sea.hull.com;            // the solver keeps a wrapped copy, the picture needs the real place
         scene.hull.c=make_float3(r.boat.o.x+r.boat.ax.x*q.x+r.boat.ay.x*q.y+r.boat.az.x*q.z,r.boat.o.y+r.boat.ax.y*q.x+r.boat.ay.y*q.y+r.boat.az.y*q.z,
@@ -1217,7 +1258,7 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
         auto place=[&](int i){const SceneMesh& m=scene.m[i];const float4 a=r.models->ball[i];return make_float4(m.o.x+m.ax.x*a.x+m.ay.x*a.y+m.az.x*a.z,m.o.y+m.ax.y*a.x+m.ay.y*a.y+m.az.y*a.z,m.o.z+m.ax.z*a.x+m.ay.z*a.y+m.az.z*a.z,m.on?a.w:0.f);};
         auto both=[&](float4 a,int i){const float4 b=quick.ball[i];if(b.w>0.f)a.w=std::fmax(a.w,std::sqrt((a.x-b.x)*(a.x-b.x)+(a.y-b.y)*(a.y-b.y)+(a.z-b.z)*(a.z-b.z))+b.w);return a;};
         for(int i=0;i<SceneMeshes;i++)quick.ball[i]=place(i);
-        quick.group[0]=both(both(quick.ball[0],3),4);quick.group[1]=both(quick.ball[1],2);
+        quick.group[0]=both(both(both(quick.ball[0],3),4),Man);quick.group[1]=both(quick.ball[1],2);
         }
     }
     stages.mark("draw  ripples");

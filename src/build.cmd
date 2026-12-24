@@ -11,5 +11,5 @@ link /nologo /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /OUT:build\Ocean.exe build\app
 for %%S in (nvngx_dlss.dll nvngx_dlssd.dll) do copy /Y "%DLSS_SDK%\lib\Windows_x86_64\rel\%%S" "build\%%S" >nul || exit /b 1
 copy /Y "%DLSS_SDK%\LICENSE.txt" "build\NVIDIA_LICENSE.txt" >nul || exit /b 1
 if not exist build\models mkdir build\models
-for %%M in (Rowboat Lighthouse Island) do copy /Y "..\models\%%M.glb" "build\models\%%M.glb" >nul || (echo Missing models\%%M.glb & exit /b 1)
+for %%M in (Rowboat Lighthouse Island OldMan) do copy /Y "..\models\%%M.glb" "build\models\%%M.glb" >nul || (echo Missing models\%%M.glb & exit /b 1)
 echo Built %CD%\build\Ocean.exe

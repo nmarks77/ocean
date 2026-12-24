@@ -9,7 +9,7 @@
 struct Oar {
     float side=1;                                    // +1 starboard (+Z), -1 port
     float3 pin{};                                    // oarlock, local
-    float phase=0,want=0,swing=0,dip=-.05f,twist=0,ease=1;
+    float phase=0,want=0,swing=0,dip=-.05f,twist=0,ease=1,part=1;   // part: share of a full stroke
     float swingRate=0,dipRate=0,load=0;
     float3 dir{},face{},blade{};                     // world: along the oar, blade normal, blade centre offset from the boat's centre
     float under=0,wetness=0;                         // share of the blade under water, water still on it
@@ -36,8 +36,8 @@ struct Boat {
         inertia=make_float3(80.f,390.f,365.f);ready=true;
         const float3 *l=m.spot("Oarlock_Left"),*r=m.spot("Oarlock_Right");
         // Seen from the bow direction, port is towards -Z.
-        oar[0].side=-1;oar[0].pin=l?*l:make_float3(.3f,3.2f,-2.86f);
-        oar[1].side=1;oar[1].pin=r?*r:make_float3(.3f,3.2f,2.86f);
+        oar[0].side=-1;oar[0].pin=l?*l:make_float3(-3.16f,3.2f,-2.67f);
+        oar[1].side=1;oar[1].pin=r?*r:make_float3(-3.16f,3.2f,2.67f);
     }
     void axes(float3& a,float3& b,float3& c)const{
         float X=q[0],Y=q[1],Z=q[2],W=q[3];
@@ -101,23 +101,44 @@ struct Boat {
         oar[0].want=std::clamp(ahead+turn,-1.f,1.f);     // the port oar pushes the bow to starboard
         oar[1].want=std::clamp(ahead-turn,-1.f,1.f);
     }
+    // As far as his arms and back go: blades towards the bow, towards the stern,
+    // and the share of the stroke that pulls.
+    static constexpr float Drive=.45f,Front=.60f,Back=-.48f;
+    // Both oars through dt solver seconds of their stroke. One back moves two
+    // oars, so while both are at work they keep time.
+    void beat(float dt){
+        const float wall=dt/TimeScale;
+        float pace[2];bool busy[2];
+        for(int k=0;k<2;k++){
+            Oar& o=oar[k];busy[k]=std::fabs(o.want)>.05f;
+            // A loaded blade slows the stroke down, as it does your back.
+            pace[k]=(o.phase<Drive?1.f/(1.f+o.load*.55f):1.f)/1.55f;
+        }
+        const bool both=busy[0]&&busy[1],against=both&&oar[0].want*oar[1].want<0;
+        if(both){
+            const float mid=.5f*(pace[0]+pace[1]);float d=oar[0].phase-oar[1].phase;d-=std::rint(d);
+            const float pull=std::clamp(2.5f*d,-.7f,.7f);pace[0]=mid*(1-pull);pace[1]=mid*(1+pull);
+        }
+        for(int k=0;k<2;k++){
+            Oar& o=oar[k];
+            // One hand pulls while the other pushes: shorter strokes.
+            o.part+=((against?.85f:1.f)-o.part)*(1-std::exp(-wall*3.f));
+            if(busy[k]||o.phase>0){o.phase+=wall*pace[k];if(o.phase>=1)o.phase=busy[k]?o.phase-1:0;}
+        }
+    }
     // Move an oar through its stroke for dt solver seconds. level: water height at its blade.
     void stroke(Oar& o,float level,float dt){
         const float wall=dt/TimeScale;
         const bool busy=std::fabs(o.want)>.05f;
         float s0=o.swing,d0=o.dip,target=0,lift=1.5f;
         o.ease+=((busy?1.f:0.f)-o.ease)*(1-std::exp(-wall*4.f));
-        constexpr float Drive=.45f,Front=.72f,Back=-.62f;
         bool pull=false;
         if(busy||o.phase>0){
-            // A loaded blade slows the stroke down, as it does your back.
-            float pace=(o.phase<Drive?1.f/(1.f+o.load*.55f):1.f)/1.75f;
-            o.phase+=wall*pace;
-            if(o.phase>=1){o.phase=busy?o.phase-1:0;}
             auto soft=[](float t){t=std::clamp(t,0.f,1.f);return t*t*(3-2*t);};
             if(o.phase<Drive){float t=o.phase/Drive;target=Front+(Back-Front)*(.25f*t+.75f*soft(t));lift=t<.10f||t>.93f?.3f:-1.0f;pull=true;}
             else{float t=(o.phase-Drive)/(1-Drive);target=Back+(Front-Back)*soft(t*1.08f);lift=t>.93f?.35f:1.35f;}
-            if(o.want<0)target=-target;
+            if(o.want<0)target=Front+Back-target;            // pushing: the same way round, backwards
+            target=.5f*(Front+Back)+(target-.5f*(Front+Back))*o.part;
         }
         o.swing+=(target-o.swing)*(1-std::exp(-wall*(busy?26.f:5.f)));
         // Reach for the water wherever the boat has put the oarlock.
@@ -127,7 +148,7 @@ struct Boat {
         float3 pin=out(make_float3(o.pin.x-com.x,o.pin.y-com.y,o.pin.z-com.z));
         float need=std::clamp((level+lift-(float(y)+pin.y))/BladeAt,-.80f,.5f);
         float R=std::sqrt(flat.y*flat.y+b.y*b.y)+1e-4f,dip=std::atan2(flat.y,std::max(.15f,b.y))-std::asin(std::clamp(need/R,-.95f,.95f));
-        dip=std::clamp(dip,-.30f,.72f);
+        dip=std::clamp(dip,-.25f,.66f);                      // from his lap to his chest
         o.dip+=std::clamp((dip-o.dip)*(1-std::exp(-wall*18.f)),-wall*4.5f,wall*4.5f);
         o.twist+=((pull?0.f:1.f)-o.twist)*(1-std::exp(-wall*14.f));
         o.swingRate=(o.swing-s0)/dt;o.dipRate=(o.dip-d0)/dt;
@@ -170,7 +191,7 @@ struct Boat {
         const bool fine=zone&&zone->impl&&vol.data;
         const float* d=shape.d.data();
         if(!fine){
-            OarBlade give[2];float3 J[2];
+            OarBlade give[2];float3 J[2];beat(whole);
             for(int k=0;k<2;k++){stroke(oar[k],level(x+oar[k].blade.x,z+oar[k].blade.z),whole);J[k]=pullOn(oar[k],sea.felt+5*k,whole,give[k]);}
             move(whole);seaHull(sea,hull(),d);seaBlades(sea,give);seaStep(sea,wall);
             settle(sea.push,J,whole);return;
@@ -182,7 +203,7 @@ struct Boat {
         constexpr int Parts=2;
         const float dt=whole/Parts;
         for(int n=0;n<Parts;n++){
-            OarBlade give[2];float3 J[2];
+            OarBlade give[2];float3 J[2];beat(dt);
             for(int k=0;k<2;k++){stroke(oar[k],level(x+oar[k].blade.x,z+oar[k].blade.z),dt);J[k]=pullOn(oar[k],zone->felt+5*k,dt,give[k]);}
             move(dt);seaHull(*zone,hull(),d);seaBlades(*zone,give);zone->keel=float(y)-3.6f;
             // Look a little astern, where the wake is.
