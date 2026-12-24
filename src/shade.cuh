@@ -50,6 +50,13 @@ template<class S> DEV float3 shadeWater(const Field& f,const Shot& s,const S& c,
         lampLight=s.m.lamp*(flash*__saturatef(dot3(n,l)*1.4f+.15f));
         colour=colour+s.m.lamp*(flash*lampShine(k,n,d,l));
     }
+    if(s.moon.x>0.f){
+        const float3 l=s.moonDir,m=moonLight(s);
+        Hit block=noHit(40.f);
+        const float open=traceScene<true>(c,p+k.broad*.1f,l,.05f,block,Aboard)?.06f:1.f;
+        lampLight=lampLight+m*(open*__saturatef(dot3(n,l)*1.4f+.15f));
+        colour=colour+m*(open*MoonShine*lampShine(k,n,d,l))+moonHalo(s,unit(make_float3(r.x,fabsf(r.y)+.02f,r.z)),s.air.clouds?softOpen(s.air,l):1.f)*(fresnel*(1.f-hidden));
+    }
     if(k.foam>0.f){
         float open=.38f+.62f*__saturatef(.5f+.5f*n.y);
         colour=mix(colour,ambient(s)*(open*k.tone)+lampLight*.030f,k.foam);

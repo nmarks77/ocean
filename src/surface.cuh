@@ -70,12 +70,31 @@ DEV Skin skinAt(const Field& f,const Shot& s,float3 p,float3 d,float t){
     // Gusts leave smoother and rougher lanes.
     float gust=.62f+.76f*noise(p.x*.021f-s.time*.16f,p.z*.034f+3.f);
     float power=(.42f+.72f*__saturatef(s.storm))*gust*(1.f-.30f*close),sx=rip.x*power,sz=rip.y*power;
+    if(s.rain.amount>0.f){
+        // Gusts of the squall race over the water as dark, rough patches.
+        const float x=(p.x-s.rain.gone.x)*.94f+(p.z-s.rain.gone.z)*.34f,z=(p.z-s.rain.gone.z)*.94f-(p.x-s.rain.gone.x)*.34f;
+        power*=1.f+fminf(1.f,s.rain.amount)*s.rain.wild*(.95f*noise(x*.016f+7.f,z*.034f)+.45f*noise(x*.055f,z*.12f+3.f)-.55f);
+    }
     k.varX=fmaxf(0.f,rip.z-rip.x*rip.x)*power*power+2e-5f;
     k.varZ=fmaxf(0.f,rip.w-rip.y*rip.y)*power*power+2e-5f;
+    float2 rings=make_float2(0.f,0.f);
+    if(s.rain.amount>0.f){
+        // Rings close by, a rough and matt sea farther out.
+        float lost=0.f;
+        if(primary){rings=rainRings(s.rain,p.x,p.z,fmaxf(sqrtf(k.width*reach),t*.0032f),lost);sx+=rings.x;sz+=rings.y;}
+        else lost=.0035f*fminf(1.f,.5f*s.rain.amount);
+        k.varX+=lost;k.varZ+=lost;
+    }
     k.n=unit(make_float3(n.x-sx*n.y,n.y,n.z-sz*n.y));
     k.lens=fminf(1.55f,fmaxf(.62f,1.f+1.5f*(sx*n.y*.8f+sz*.6f)));
     float2 here=water(f,p);
     foamAt(s,k,here,t);
+    // Far away the drops together leave a faint pale skin on the water.
+    if(s.rain.amount>0.f){
+        // Drops sink into foam without a ring.
+        if(k.foam>.05f){const float q=__saturatef(k.foam*1.5f);k.n=unit(k.n+make_float3(rings.x*n.y*q,0.f,rings.y*n.y*q));}
+        k.foam=1.f-(1.f-k.foam)*(1.f-.022f*s.rain.amount*ramp(30.f,170.f,t)*(primary?1.f:.6f));
+    }
     // Close to the boat only thick foam covers the surface. Thinner foam stays
     // a cloud of bubbles in the water, which wade() lets the light through.
     if(close>0.f)k.foam*=mixf(1.f,ramp(.30f,1.05f,here.y/fmaxf(here.x,.25f)),close);
@@ -92,6 +111,19 @@ DEV float lampFlash(const Shot& s,float3 l){
     float turn=atan2f(-l.z,-l.x)-s.beam;
     return 1.f+s.m.swing*(expf(-14.f*(1.f-cosf(turn)))+expf(-14.f*(1.f+cosf(turn))));
 }
+// The two lights that are looked for on their own: 0 the lamp, 1 the moon.
+struct Glare {float3 way,light;};
+DEV bool glareAt(const Shot& s,int i,float3 p,Glare& g){
+    if(i==0){
+        if(s.m.lamp.x<=0.f)return false;
+        g.way=unit(s.lampAt-p);g.light=s.m.lamp*lampFlash(s,g.way);
+    }else{
+        if(s.moon.x<=0.f)return false;
+        g.way=s.moonDir;g.light=moonLight(s);
+    }
+    return true;
+}
+constexpr float MoonShine=2.4f;                      // glitter of the moon next to that of the lamp
 // Mirror glitter of the lamp from ripples too small to see one by one.
 DEV float lampShine(const Skin& k,float3 n,float3 d,float3 l){
     float3 h=unit(l-d);
@@ -135,6 +167,7 @@ DEV float wade(const Field& f,const Shot& s,float3 p,float3 q,float jitter,float
     const float3 light=ambient(s);
     float3 lamp=make_float3(0.f,0.f,0.f);
     if(s.m.lamp.x>0.f){float3 to=s.lampAt-p;lamp=s.m.lamp*(.05f*lampFlash(s,unit(to)));}
+    if(s.moon.x>0.f)lamp=lamp+moonLight(s)*.040f;
     const float close=fineness(f,p);
     float t=0.f,step=mixf(.50f,.16f,close),last=0.f;
     for(int i=0;i<steps;i++){

@@ -1,6 +1,8 @@
 #pragma once
 // Light and cover of the cloud layer for the time of day and the storm.
-static Air weather(float hour,float storm,float time){
+// moon: 0 to 1, how much of it is up.
+const float3 MoonWay=make_float3(-.9716f,.1994f,.1279f);
+static Air weather(float hour,float storm,float time,float moon=0.f){
     struct Light {float3 key,high,low;};
     static const Light m[3]={
         //  sun or moon             above the clouds         haze at the horizon
@@ -13,7 +15,16 @@ static Air weather(float hour,float storm,float time){
     Air s{};
     s.key=g(m[i].key,m[i+1].key);s.high=g(m[i].high,m[i+1].high);s.low=g(m[i].low,m[i+1].low);
     s.level=s.high;
-    s.keyDir=make_float3(-.7995f,.4197f,.4298f);         // unit length
+    s.keyDir=s.rayDir=make_float3(-.7995f,.4197f,.4298f);         // unit length
+    // Late at dusk the light of the clouds goes over from the sun to the moon.
+    const float up=moon*std::fmin(1.f,std::fmax(0.f,(hour-1.25f)*2.f));
+    if(up>0.f){
+        auto between=[&](float3 a,float3 b){a=make_float3(a.x+(b.x-a.x)*up,a.y+(b.y-a.y)*up,a.z+(b.z-a.z)*up);const float l=1.f/std::sqrt(a.x*a.x+a.y*a.y+a.z*a.z);return make_float3(a.x*l,a.y*l,a.z*l);};
+        s.keyDir=between(s.keyDir,MoonWay);s.rayDir=between(s.rayDir,make_float3(-.878f,.4615f,.1258f));
+        s.key=make_float3(s.key.x*(1.f+.75f*up),s.key.y*(1.f+.85f*up),s.key.z*(1.f+up));
+    }
+    // The gap around the moon breathes over a minute or so, so that clouds keep crossing it.
+    s.part=up*(.39f+.36f*storm+.13f*std::sin(.090f*time+.6f)+.09f*std::sin(.037f*time+2.f));
     s.cover=.30f+.36f*storm;s.thick=.012f+.010f*storm;s.drift=time;s.soften=15000.f;
     return s;
 }

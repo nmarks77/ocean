@@ -30,6 +30,7 @@ DEV float dielectric(float c,float eta,float& cosT){
 DEV float3 heaven(const Shot& s,float3 d,int bounce){
     float3 c=bounce<2?misted(s,d,sky(s,d,3)):softSky(s,d);
     if(s.m.lamp.x>0.f)c=c+lampGlow(s,d,Far,false);
+    if(s.moon.x>0.f)c=c+moonHalo(s,d,s.air.clouds?softOpen(s.air,d):1.f);
     return c;
 }
 template<class S> DEV float lampVisible(const Field& f,const S& c,const Shot& s,float3 p,float3 n,float3 l){
@@ -51,10 +52,14 @@ template<bool lamp,class S> DEV bool turn(const Field& f,const Shot& s,const S& 
     const float foam=k.foam*(inside?.8f:1.f);
     if(k.solid){
         if(k.glow>0.f){sum=sum+left*glowOf(s,k,d);return true;}
-        if(lamp&&s.m.lamp.x>0.f&&aboard(k.solid)){
-            float3 l=unit(s.lampAt-k.p);
-            float faceL=__saturatef(dot3(k.n,l));
-            if(faceL>0.f&&dot3(k.broad,l)>0.f)sum=sum+left*k.paint*s.m.lamp*(.034f*(1.f-k.metal)*faceL*lampFlash(s,l)*lampVisible(f,c,s,k.p,k.broad,l));
+        if(lamp)for(int i=0;i<2;i++){
+            Glare g;
+            if((i==0&&!aboard(k.solid))||!glareAt(s,i,k.p,g))continue;
+            const float faceL=__saturatef(dot3(k.n,g.way));
+            if(faceL<=0.f||dot3(k.broad,g.way)<=0.f)continue;
+            float3 much=k.paint*(.034f*(1.f-k.metal));
+            if(i)much=much+make_float3(1.f,1.f,1.f)*gloss(k,d,g.way);
+            sum=sum+left*much*g.light*(faceL*lampVisible(f,c,s,k.p,k.broad,g.way));
         }
         float F=schlick(-dot3(k.n,d),k.rough)*(1.f-k.metal);
         float shine=F+k.metal*luma(k.paint),pick=fminf(.9f,fmaxf(.08f,shine/(shine+(1.f-k.metal)*luma(k.paint)+1e-4f)));
@@ -73,19 +78,21 @@ template<bool lamp,class S> DEV bool turn(const Field& f,const Shot& s,const S& 
         // Foam scatters like fresh snow, dimmer where it is thin.
         float white=__saturatef(k.tone*.95f);
         if(inside){sum=sum+left*ambient(s)*(.45f*white);return true;}
-        if(lamp&&s.m.lamp.x>0.f){
-            float3 l=unit(s.lampAt-k.p);
-            float face=__saturatef(dot3(k.n,l)*1.4f+.15f);
-            if(face>0.f)sum=sum+left*s.m.lamp*(.030f*white*face*lampFlash(s,l)*lampVisible(f,c,s,k.p,k.broad,l));
+        if(lamp)for(int i=0;i<2;i++){
+            Glare g;
+            if(!glareAt(s,i,k.p,g))continue;
+            const float face=__saturatef(dot3(k.n,g.way)*1.4f+.15f);
+            if(face>0.f)sum=sum+left*g.light*(.030f*white*face*lampVisible(f,c,s,k.p,k.broad,g.way));
         }
         d=around(unit(mix(k.broad,k.n,.5f)),seed);
         left=left*white;
     }else{
         float3 n=inside?k.n*-1.f:facingNormal(k.n,d,b==0?.070f+.10f*fabsf(d.y):.05f);
-        if(!inside&&b<2&&lamp&&s.m.lamp.x>0.f){
-            float3 l=unit(s.lampAt-k.p);
-            float shine=lampShine(k,n,d,l);
-            if(shine>2e-4f)sum=sum+left*s.m.lamp*(shine*lampFlash(s,l)*lampVisible(f,c,s,k.p,k.broad,l));
+        if(!inside&&b<2&&lamp)for(int i=0;i<2;i++){
+            Glare g;
+            if(!glareAt(s,i,k.p,g))continue;
+            const float shine=lampShine(k,n,d,g.way)*(i?MoonShine:1.f);
+            if(shine>2e-4f)sum=sum+left*g.light*(shine*lampVisible(f,c,s,k.p,k.broad,g.way));
         }
         float3 m=microFacet(k,n,seed);
         if(dot3(m,d)>-.02f)m=facingNormal(m,d,.05f);
@@ -118,7 +125,7 @@ DEV bool halt(const Shot& s,Walk& w){
         if(roll(w.seed)>stay)return true;
         left=left*(1.f/fmaxf(.02f,stay));
     }
-    const float cap=60.f*luma(ambient(s))+(s.m.lamp.x>0.f?6.f:0.f);
+    const float cap=60.f*luma(ambient(s))+(s.m.lamp.x>0.f||s.moon.x>0.f?6.f:0.f);
     if(luma(sum)>cap){sum=sum*(cap/luma(sum));return true;}
     if(++w.b<s.bounces)return false;
     // Out of bounces. Close with a plain estimate instead of black.
@@ -129,8 +136,8 @@ DEV bool halt(const Shot& s,Walk& w){
     return true;
 }
 // Follow it to the next surface. True: it is done and sum is its light.
-DEV bool stride(const Field& f,const Shot& s,const Scene& c,Walk& w){
-    if(turn<true>(f,s,c,w))return true;
+template<bool lamp> DEV bool stride(const Field& f,const Shot& s,const Scene& c,Walk& w){
+    if(turn<lamp>(f,s,c,w))return true;
     Skin& k=w.k;float3 &d=w.d,&sum=w.sum,&left=w.left;unsigned& seed=w.seed;const bool inside=w.inside;
     const int b=w.b;
     float t;
@@ -158,9 +165,9 @@ DEV bool stride(const Field& f,const Shot& s,const Scene& c,Walk& w){
     }
     return halt(s,w);
 }
-DEV float3 tracePath(const Field& f,const Shot& s,const Scene& c,const Skin& k,float3 d,unsigned seed){
+template<bool lamp> DEV float3 tracePath(const Field& f,const Shot& s,const Scene& c,const Skin& k,float3 d,unsigned seed){
     Walk w;setOut(w,k,d,seed);
-    while(!stride(f,s,c,w));
+    while(!stride<lamp>(f,s,c,w));
     return w.sum;
 }
 
@@ -223,7 +230,7 @@ DEV void keepPath(const Reservoirs& a,int id,const Pool& r,float3 broad,float t,
         if(last){a.past[id]=out;a.pastValue[id]=value;}
     }
 }
-template<bool spatial>
+template<bool spatial,bool lamp>
 __global__ void resample(Field f,Shot s,Scene c,Flow flow,Reservoirs a,int sample){
     int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
     if(px>=s.w||py>=s.h)return;
@@ -243,7 +250,7 @@ __global__ void resample(Field f,Shot s,Scene c,Flow flow,Reservoirs a,int sampl
     Pool r{0u,0.f,0.f,make_float3(0.f,0.f,0.f)};
     if(!spatial){
         unsigned key=hashi(root^0x1a75fb47u);
-        feed(r,key,tracePath(f,s,c,k,d,key),1.f,1.f,floor,dice);
+        feed(r,key,tracePath<lamp>(f,s,c,k,d,key),1.f,1.f,floor,dice);
         float x,y,dist;
         if(!s.plain&&!s.reset&&last&&project(s,k.solid?wasAt(c,k.solid-1,p):p-waterSpeed(f,flow,p,k.broad)*s.delta,x,y,dist)){
             int i=int(floorf(x-s.jx0)),j=int(floorf(y-s.jy0));
@@ -252,7 +259,7 @@ __global__ void resample(Field f,Shot s,Scene c,Flow flow,Reservoirs a,int sampl
                 uint4 o=a.past[q];
                 if((o.z&255u)&&fabsf(a.pastValue[q].w-dist)<slack(s,dist,1.5f)&&dot3(unpackNormal(o.w),k.broad)>.88f){
                     float W;memcpy(&W,&o.y,4);
-                    feed(r,o.x,tracePath(f,s,c,k,d,o.x),W,fminf(6.f,float(o.z&255u)),floor,dice);
+                    feed(r,o.x,tracePath<lamp>(f,s,c,k,d,o.x),W,fminf(6.f,float(o.z&255u)),floor,dice);
                 }
             }
         }
@@ -269,7 +276,7 @@ __global__ void resample(Field f,Shot s,Scene c,Flow flow,Reservoirs a,int sampl
             o=a.info[q];
             if(!(o.z&255u)||fabsf(a.value[q].w-t)>slack(s,t,4.f)||dot3(unpackNormal(o.w),k.broad)<.80f)continue;
             memcpy(&W,&o.y,4);
-            feed(r,o.x,tracePath(f,s,c,k,d,o.x),W,float(o.z&255u),floor,dice);
+            feed(r,o.x,tracePath<lamp>(f,s,c,k,d,o.x),W,float(o.z&255u),floor,dice);
         }
     }
     keepPath<spatial>(a,id,r,k.broad,t,floor,sample,last);
@@ -610,14 +617,14 @@ __global__ void developPath(Field f,Shot s,Reservoirs a,float4* out){
     int id=px+py*s.w;
     float3 d=rayOf(s,px+.5f+s.jx,py+.5f+s.jy),c;
     float t=a.hit[id].t;
-    if(t<0.f){c=sky(s,d,5);t=Far;}
+    if(t<0.f){c=sky(s,d,5)+beyondClouds(s,d);t=Far;}
     else{
         float4 m=a.sum[id];float w=1.f/fmaxf(1.f,m.w);
         c=make_float3(m.x*w,m.y*w,m.z*w);
         if(!isfinite(c.x+c.y+c.z))c=s.m.low;
         c=mix(haze(s,d),c,expf(-t/s.m.fog));
     }
-    if(s.air.mist<=0.f)c=c+lampGlow(s,d,t);          // or later, with the fog
+    if(!s.air.veil)c=c+lampGlow(s,d,t);          // or later, with the fog
     out[id]=make_float4(c.x,c.y,c.z,t);
 }
 // Take the paint out of the light before filtering and put it back afterwards,

@@ -6,9 +6,10 @@ Row a wooden boat through an endless storm. Every wave near you is simulated wat
 
 *Path traced in real time on an RTX 4090.*
 
-| | | |
-| --- | --- | --- |
-| ![The boat from above, with foam along the hull and a white swirl where each oar left the water.](docs/wake.jpg) | ![The same sea at night under moonlit clouds, with light fog around the lighthouse lamp.](docs/night.jpg) | ![Thick fog at dusk. The lighthouse is a dim shape with a warm glow at the top.](docs/fog.jpg) |
+| | |
+| --- | --- |
+| ![The boat at night under a big moon that breaks through the clouds. It draws a silver path on the waves beside the gold one of the lighthouse.](docs/moon.jpg) | ![A downpour blown sideways by the wind. A wave breaks in front of the boat and the lighthouse fades in the rain.](docs/rain.jpg) |
+| ![The boat from above, with foam along the hull and a white swirl where each oar left the water.](docs/wake.jpg) | ![Thick fog at dusk. The lighthouse is a dim shape with a warm glow at the top.](docs/fog.jpg) |
 
 Ocean grew out of [Dam Break](https://github.com/nmarks77/dam-break) and is a step towards a game about a lighthouse keeper in a storm.
 
@@ -38,7 +39,9 @@ The build puts the models and the DLSS runtime files beside `Ocean.exe`.
 | **1** to **5** | Calm, Swell, Rough, Storm, Monster storm |
 | **L** | Gray day, Dusk, Night |
 | **K** | Volumetric clouds on or off |
+| **M** | Moon at dusk and night: off, moon, big moon |
 | **G** | Sea fog: off, light, thick |
+| **V** | Rain: off, light, downpour |
 | **O** | Optimization on or off. Much faster path tracing, see [Speed](#speed) |
 | **C** | Camera: follow the boat, aboard, free |
 | Drag, scroll | Look around, change distance or height |
@@ -60,12 +63,12 @@ Measured on an RTX 4090 at 2560 x 1440 while rowing in the Rough setting. Path t
 
 | Lighting | Fine water | Optimization off | Optimization on |
 | --- | --- | ---: | ---: |
-| Path tracing | 6.3 cm (default) | 25 fps | 39 fps |
+| Path tracing | 6.3 cm (default) | 24 fps | 38 fps |
 | Path tracing, clouds | 6.3 cm | 26 fps | 38 fps |
 | Path tracing | 5 cm | 21 fps | 34 fps |
 | Path tracing off, DLSS off | 6.3 cm | 58 fps | 68 fps |
 
-Clouds take about 0.5 ms per frame and fog about 0.3 ms.
+The first row was measured with version 1.8, the others with 1.6. Clouds take about 0.5 ms per frame, rain about 0.5 ms and fog about 0.3 ms. The moon costs too little to tell apart from the difference between runs.
 
 Optimization starts off. Press **O** to switch it on. It keeps the fine water only near the surface, skips empty air and models that a ray cannot hit, and runs the path tracer as a row of small programs instead of a big one. The light is the same, but the waves and spray around the boat do not match exactly.
 
@@ -77,6 +80,8 @@ Optimization starts off. Press **O** to switch it on. It keeps the fine water on
 - **The foam** near the boat is bubbles inside the water that light passes through.
 - **The clouds** are a ray-marched layer between about 600 and 2200 m, lit by the sun or moon. Stronger storms close the sky. They are painted into a map of the whole sky, a sixteenth of it per frame. Water reflections and daylight read the same map, so clouds cost little.
 - **The fog** lies on the water and drifts in banks. The lighthouse beams show up where they cross it.
+- **The moon** stands to the left of the lighthouse. Clouds drift across it, glow at their edges and dim its light on the sea. It lights the foam, wood, fog and rain, and leaves a glittering path on the waves.
+- **The rain** follows the wind, which gusts, turns and swirls. It crosses the sea in sheets and blows harder in a stronger storm. Wood and stone get dark and glossy when wet.
 - **The renderer** marches rays through the 3-D water. The optional path tracer reuses samples between pixels and frames. See Lin et al., [Generalized Resampled Importance Sampling](https://research.nvidia.com/labs/rtr/publication/lin2022generalized/).
 
 ### Known limits
@@ -85,7 +90,9 @@ Optimization starts off. Press **O** to switch it on. It keeps the fine water on
 - The wake fades when it leaves the 8 m square.
 - The torn pattern in thin foam and the finest wind ripples are drawn on top of the simulation.
 - The lighthouse stays on the horizon. You cannot reach it, and waves pass through its shore.
-- The moon lights the clouds at night but is not drawn yet.
+- The moon does not move across the sky or change its phase.
+- Rain does not push the water or fill the boat, and the wind does not push the boat.
+- There is no sound.
 - Reflections see a smooth fog without its banks.
 
 This is a visual simulation, not a tool for engineering or navigation.
@@ -101,6 +108,8 @@ The boat, lighthouse and island are in [models](models) as `.glb` files with the
 - [coupling.cuh](src/coupling.cuh), [hull.h](src/hull.h), [boat.h](src/boat.h): the hull, the oars and how they trade forces with the water.
 - [view.cu](src/view.cu), [surface.cuh](src/surface.cuh), [shade.cuh](src/shade.cuh): the water surface and the fast renderer.
 - [clouds.cuh](src/clouds.cuh), [weather.h](src/weather.h): clouds, fog and their light.
+- [moon.cuh](src/moon.cuh): the moon, its halo and the stars.
+- [rain.cuh](src/rain.cuh), [drops.cuh](src/drops.cuh): the wind, the rain and the drops on the lens.
 - [path.cuh](src/path.cuh), [scene.cuh](src/scene.cuh): the path tracer and the models.
 - [dlss.cpp](src/dlss.cpp), [ngx.cpp](src/ngx.cpp): the DLSS adapter.
 - [timing.h](src/timing.h): times each stage for `--bench --profile`.

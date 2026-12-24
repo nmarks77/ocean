@@ -247,17 +247,38 @@ k.rough=a.rough*P.w;k.metal=a.metal*R.z;
         float wet=ramp(ours?1.5f:4.2f+3.f*s.storm,ours?-.2f:1.2f,p.y-level+noise(p.x*.5f+p.z*.35f,p.y*.4f+p.z*.3f)*(ours?.8f:2.f));
         k.paint=k.paint*(1.f-.42f*wet);k.rough=mixf(k.rough,k.rough*.35f+.05f,wet);
     }
+    if(s.rain.wet>0.f&&k.glow==0.f){
+        // Rain soaks what lies open to the sky: darker, and glossy where it lies flat.
+        const float film=s.rain.wet*(.35f+.65f*k.open)*(.38f+.62f*__saturatef(k.broad.y*1.5f));
+        const float pools=noise(p.x*2.1f+5.f,p.z*2.1f+p.y*1.3f);
+        k.paint=k.paint*(1.f-.48f*film);
+        k.rough=mixf(k.rough,.07f+.22f*pools,.88f*film);
+        k.n=unit(mix(k.n,k.broad,.45f*film*__saturatef(k.broad.y)));
+        if(primary&&s.rain.amount>0.f&&k.broad.y>.55f&&width<.02f){
+            // Rings in the water that stands on seats and floor.
+            float lost;const float3 r=p-m.o;
+            const float2 g=rainRings(s.rain,dot3(r,m.ax)*1.5f+40.f,dot3(r,m.az)*1.5f+40.f,width*1.5f,lost);
+            k.n=unit(k.n-(m.ax*g.x+m.az*g.y)*(.55f*film));
+        }
+    }
     k.rough=fminf(1.f,fmaxf(.05f,k.rough));
     return k;
 }
 DEV float3 glowOf(const Shot& s,const Skin& k,float3 d){return s.m.lamp*1.6f+k.paint*softSky(s,make_float3(d.x,fabsf(d.y)+.2f,d.z))*.45f;}
 DEV float schlick(float c,float rough){float q=1.f-__saturatef(c),q2=q*q;return .04f+.96f*q2*q2*q*(1.f-rough)*(1.f-rough);}
+// Highlight of the moon on wet or worn wood.
+DEV float gloss(const Skin& k,float3 d,float3 l){
+    const float3 h=unit(l-d);
+    const float a=fmaxf(.02f,k.rough*k.rough),a2=a*a,c=__saturatef(dot3(k.n,h)),q=c*c*(a2-1.f)+1.f;
+    return .027f*schlick(__saturatef(-dot3(d,h)),k.rough)*fminf(60.f,a2/(3.14159f*q*q));
+}
 // Plain daylight on a solid, without tracing.
 DEV float3 shadeSolid(const Shot& s,const Skin& k,float3 d){
     const float up=.10f+.90f*k.open;
     if(k.glow>0.f)return glowOf(s,k,d);
     float3 light=ambient(s)*((.40f+.60f*(.5f+.5f*k.n.y))*up);
     if(s.m.lamp.x>0.f){float3 l=unit(s.lampAt-k.p);light=light+s.m.lamp*(.034f*__saturatef(dot3(k.n,l))*lampFlash(s,l)*up*(aboard(k.solid)?1.f:.0f));}
+    if(s.moon.x>0.f)light=light+moonLight(s)*(.034f*__saturatef(dot3(k.n,s.moonDir))*up);
     float c=-dot3(k.n,d);float3 r=d+k.n*(2.f*c);r.y=fabsf(r.y);
     float F=schlick(c,k.rough);
     float3 mirror=softSky(s,r)*(up*mixf(1.f,.55f,k.rough));

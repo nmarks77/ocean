@@ -12,6 +12,8 @@ struct SeaQuality {
     float clarity=1.f;        // how far you can see into the water
     bool clouds=false;        // volumetric clouds
     int mist=0;               // sea fog: 0 off, 1 light, 2 thick
+    int moon=0;               // 0 off, 1 moon, 2 a big one. Rises at dusk
+    int rain=0;               // 0 off, 1 light, 2 downpour
     bool plain=false;         // tests only: no path sharing
     int friends=0;            // tests only: neighbours to share paths with, 0 picks
     bool raw=false;           // tests only: skip the noise filter

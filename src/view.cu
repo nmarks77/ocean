@@ -291,6 +291,7 @@ struct Mood {                 // everything that changes between day and night
     float cloudy,fog,grain,drops,swing;
 };
 #include "clouds.cuh"
+#include "rain.cuh"
 struct Shot {
     int w,h;
     float3 eye,right,up,fwd,eye0,right0,up0,fwd0;
@@ -307,6 +308,9 @@ struct Shot {
     bool plain;                   // tests only: no path sharing
     float sharp;
     Air air;                      // clouds and sea fog
+    Fall rain;
+    float3 moon,moonDir;          // its light, and the way to it
+    float moonWide,moonFull;      // radius as an angle, brightness of the disc
 };
 DEV float hash2(int x,int y){return float(hashi(unsigned(x)*73856093u^unsigned(y)*19349663u)>>8)*(1.f/16777216.f);}
 DEV float noise(float x,float y){
@@ -325,12 +329,14 @@ DEV float fbm(float x,float y,int octaves){
 DEV float3 ambient(const Shot& s){return s.air.clouds?domeMean(s.air):mix(s.m.low,s.m.top,.62f);}
 // What far things fade into.
 DEV float3 haze(const Shot& s,float3 d){
-    return s.air.clouds?hazeAt(s.air,d):s.m.low;
+    const float3 c=s.air.clouds?hazeAt(s.air,d):s.m.low;
+    // Rain far away is a little darker and bluer than plain haze.
+    return s.air.rain>0.f?c*mix(make_float3(1.f,1.f,1.f),make_float3(.74f,.80f,.86f),fminf(1.f,.5f*s.air.rain)):c;
 }
 // Share of light that crosses the air over a distance.
 DEV float airClear(const Shot& s,float y,float up,float t){
     const float a=expf(-t/s.m.fog);
-    return s.air.mist>0.f?a*mistClear(s.air,y,up,t):a;
+    return s.air.veil?a*mistClear(s.air,y,up,t):a;
 }
 // Where a light would sit behind the overcast. Barely visible by day.
 DEV float3 veiled(){return make_float3(-.8593f,.2350f,.4543f);}
@@ -350,25 +356,29 @@ DEV float3 sky(const Shot& s,float3 d,int octaves){
     return c*(1.f+.07f*powf(g,3.f));
 }
 // The sky as seen from the water, through any fog above it.
-DEV float3 misted(const Shot& s,float3 d,float3 c){return s.air.mist>0.f?mix(haze(s,d),c,mistClear(s.air,SeaDepth,fmaxf(.004f,d.y),4000.f)):c;}
+DEV float3 misted(const Shot& s,float3 d,float3 c){return s.air.veil?mix(haze(s,d),c,mistClear(s.air,SeaDepth,fmaxf(.004f,d.y),4000.f)):c;}
 DEV float3 softSky(const Shot& s,float3 d){
     return misted(s,d,s.air.clouds?softDomeAt(s.air,d):mix(s.m.low,s.m.top,ramp(-.04f,.50f,fmaxf(d.y,0.f)))+s.m.cloud*(.10f*s.m.cloudy*__saturatef(d.y*2.f)));
 }
+#include "moon.cuh"
 // Fog in front of the first thing a pixel shows, with its banks and gaps.
 DEV float3 throughMist(const Shot& s,float3 d,float t,float3 c,unsigned seed){
-    if(s.air.mist<=0.f)return c;
+    if(!s.air.veil)return c;
     // Nothing left above the layer.
     const float top=SeaDepth+mistHigh(s.air)*5.f;
-    if(d.y>1e-4f)t=fminf(t,fmaxf(0.f,(top-s.eye.y)/d.y));
+    if(s.air.rain>0.f)t=fminf(t,s.air.mist>0.f?2600.f:RainDeep*(1.f-.45f*__saturatef(d.y*1.6f)));
+    else if(d.y>1e-4f)t=fminf(t,fmaxf(0.f,(top-s.eye.y)/d.y));
     t=fminf(t,2600.f);
     const int steps=26;
     const float jitter=float(hashi(seed)>>8)*(1.f/16777216.f);
     float depth=0.f,from=0.f;
     for(int i=0;i<steps;i++){
         const float q=(i+1.f)/steps,to=t*q*q*q*.55f+t*q*q*.45f,at=mixf(from,to,jitter);
-        depth+=mistAt(s.air,s.eye+d*at)*(to-from);from=to;
+        depth+=mistAt(s.air,s.eye+d*at,at)*(to-from);from=to;
     }
-    return mix(haze(s,d),c,expf(-depth));
+    float3 far=haze(s,d);
+    if(s.moon.x>0.f)far=far+moonLight(s)*fminf(.10f,.0021f/(1.022f-dot3(d,s.moonDir)));     // moonlit fog
+    return mix(far,c,expf(-depth));
 }
 // Fogged glow of the lamp. Angles are measured from its centre.
 DEV float3 lampGlow(const Shot& s,float3 d,float t,bool direct=true){
@@ -399,13 +409,14 @@ DEV float3 lampGlow(const Shot& s,float3 d,float t,bool direct=true){
         float w=2.2f+u*.045f;
         float one=expf(-dot3(gap,gap)/(w*w))*expf(-u/260.f)/(w*.45f)*sqrtf(q)/fmaxf(.30f,q);
         // Fog is what makes a beam visible. It shows its banks.
-        if(s.air.mist>0.f)one*=1.f+(3.f*fminf(1.f,s.air.mist)+3600.f*mistAt(s.air,s.eye+d*v))*mistClear(s.air,s.eye.y,d.y,v);
+        if(s.air.veil)one*=1.f+(3.f*fminf(1.f,s.air.mist+.7f*s.air.rain)+3600.f*mistAt(s.air,s.eye+d*v))*mistClear(s.air,s.eye.y,d.y,v);
         beam+=one;
     }
-    if(s.air.mist>0.f){
+    if(s.air.veil){
         const float through=mistClear(s.air,s.eye.y,l.y,dist);
         core*=.25f+.75f*through;
-        halo=halo*(1.f+1.2f*s.air.mist)+.050f*s.air.mist*expf(-r/.16f);
+        const float damp=s.air.mist+.5f*s.air.rain;
+        halo=halo*(1.f+1.2f*damp)+.050f*damp*expf(-r/.16f);
     }
     return s.m.lamp*(core+(halo+bar)*seen+.030f*beam);
 }
@@ -481,14 +492,14 @@ __global__ void traceSea(Field f,Shot s,S scene,const Hit* hits,float4* out){
     const Hit h=hits[id];
     float t=h.t;
     float3 c;
-    if(t<0.f){c=sky(s,d,5);t=Far;}
+    if(t<0.f){c=sky(s,d,5)+beyondClouds(s,d);t=Far;}
     else{
         float3 p=s.eye+d*t;
         unsigned seed=hashi(id*7u+s.index*971u);
         c=h.id?shadeSolid(s,skinSolid(f,s,scene,h,p,d,t/s.focus,true),d):shadeWater(f,s,scene,p,d,t,seed);
         c=mix(haze(s,d),c,expf(-t/s.m.fog));
     }
-    if(s.air.mist<=0.f)c=c+lampGlow(s,d,t);          // or later, with the fog
+    if(!s.air.veil)c=c+lampGlow(s,d,t);          // or later, with the fog
     out[id]=make_float4(c.x,c.y,c.z,t);
 }
 // The fog in front, and the lamp shining through it. Only runs when there is fog.
@@ -504,6 +515,7 @@ DEV float3 rgb(float4 a){return make_float3(a.x,a.y,a.z);}
 DEV float3 tone(float3 c){return make_float3(c.x/(1.f+c.x),c.y/(1.f+c.y),c.z/(1.f+c.z));}
 DEV float3 untone(float3 c){return make_float3(c.x/fmaxf(.02f,1.f-c.x),c.y/fmaxf(.02f,1.f-c.y),c.z/fmaxf(.02f,1.f-c.z));}
 #include "path.cuh"
+#include "drops.cuh"
 // Spray is drawn as soft points, repeated for the nearest copies of the tile.
 // mid.y > 0: spray of the fine zone, drawn once, streaked by its own speed.
 __global__ void splatSpray(Shot s,float3 mid,const float4* pos,const float4* vel,int count,const float4* image,unsigned* sum){
@@ -552,7 +564,7 @@ __global__ void neuralGuides(Field f,Shot s,Scene scene,Flow flow,NeuralIO io,co
     int id=px+py*s.w;
     float4 c=image[id];
     float cover=.9f*(1.f-expf(-float(spray[id])*(1.f/900.f)));
-    const float3 white=ambient(s)*.80f+s.m.lamp*.008f;
+    const float3 white=ambient(s)*.80f+s.m.lamp*.008f+(s.moon.x>0.f?moonLight(s)*.035f:make_float3(0.f,0.f,0.f));
     float3 lit=mix(make_float3(c.x,c.y,c.z),white,cover);
     float3 d=rayOf(s,px+.5f+s.jx,py+.5f+s.jy),n=d*-1.f,kd=make_float3(0.f,0.f,0.f),move=make_float3(0.f,0.f,0.f);
     float t=c.w,ks=0.f,rough=1.f,hit=0.f,z=65000.f;
@@ -609,7 +621,7 @@ __global__ void takeNeural(Shot s,NeuralIO io,float4* out){
 __global__ void resolveSea(Shot s,Scene scene,const Hit* hits,const float4* image,const unsigned* spray,const float4* old,float4* out){
     int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
     if(px>=s.w||py>=s.h)return;
-    const float3 white=ambient(s)*.80f+s.m.lamp*.008f;
+    const float3 white=ambient(s)*.80f+s.m.lamp*.008f+(s.moon.x>0.f?moonLight(s)*.035f:make_float3(0.f,0.f,0.f));
     float3 now,lo=make_float3(9,9,9),hi=make_float3(0,0,0);
     for(int k=0;k<9;k++){
         int x=min(s.w-1,max(0,px+k%3-1)),y=min(s.h-1,max(0,py+k/3-1)),i=x+y*s.w;
@@ -645,7 +657,7 @@ DEV float film(float x){                        // straight, with a soft shoulde
     if(x>.62f)x=.62f+.38f*(1.f-expf((.62f-x)/.38f));
     return x<.0031308f?12.92f*x:1.055f*powf(x,.41667f)-.055f;
 }
-__global__ void present(Shot s,const float4* image,uchar4* out){
+__global__ void present(Shot s,const float4* image,Veil veil,uchar4* out){
     int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
     if(px>=s.w||py>=s.h)return;
     int id=px+py*s.w;
@@ -655,6 +667,7 @@ __global__ void present(Shot s,const float4* image,uchar4* out){
     float3 around=(rgb(image[id+xl])+rgb(image[id+xr])+rgb(image[id+yu])+rgb(image[id+yd]))*.25f;
     float3 sharp=c+(c-around)*s.sharp;
     c=untone(make_float3(fminf(.96f,fmaxf(0.f,sharp.x)),fminf(.96f,fmaxf(0.f,sharp.y)),fminf(.96f,fmaxf(0.f,sharp.z))));
+    if(s.rain.amount>0.f)c=throughLens(s,image,px,py,rained(s,veil,px,py,c));
     float x=(px+.5f)/s.w-.5f,y=((py+.5f)-.5f*s.h)/s.w;
     // Drops on the lens hold a tiny upside-down picture: sea above, sky below.
     for(int k=0;k<9&&s.m.drops>0.f;k++){
@@ -759,6 +772,12 @@ struct State {
     cudaArray_t shapeArray=nullptr,detailArray=nullptr;
 #endif
     bool painted=false;float mist=0.f;
+    float moonSize=0.f;
+    float moon=0.f;int moonWas=0;                     // how much of the moon is up
+    float rain=0.f,wet=0.f;                           // what falls now, and how soaked things are
+    float lean=0.f,gale=0.f;
+    double blownX=0,blownZ=0;                         // how far the wind has carried the rain
+    unsigned *cover=nullptr,*lit=nullptr;
     float4 *image=nullptr,*history=nullptr,*resolved=nullptr;
     unsigned* spray=nullptr;
     uchar4* pixels=nullptr;
@@ -777,10 +796,10 @@ struct State {
     cudaTextureObject_t texture=0;
 #endif
     void freeScreen(){
-        void* all[]={image,history,resolved,spray,pixels,paths.info,paths.past,paths.value,paths.pastValue,paths.sum,hits,errands.seed,errands.other,errands.light,errands.ground,crowd.at,crowd.way,crowd.left,crowd.sum,crowd.up,crowd.hit,crowd.count};for(void* p:all)if(p)cudaFree(p);
+        void* all[]={image,history,resolved,spray,pixels,paths.info,paths.past,paths.value,paths.pastValue,paths.sum,hits,errands.seed,errands.other,errands.light,errands.ground,cover,lit,crowd.at,crowd.way,crowd.left,crowd.sum,crowd.up,crowd.hit,crowd.count};for(void* p:all)if(p)cudaFree(p);
         for(void* p:crowd.line)if(p)cudaFree(p);
         paths={};errands={};crowd={};hits=nullptr;
-        image=history=resolved=nullptr;spray=nullptr;pixels=nullptr;w=h=0;screen=0;
+        image=history=resolved=nullptr;spray=cover=lit=nullptr;pixels=nullptr;w=h=0;screen=0;
     }
     ~State(){
         freeScreen();
@@ -1030,12 +1049,42 @@ static void noiseTexture(cudaArray_t& array,cudaTextureObject_t& texture,unsigne
     check(cudaCreateTextureObject(&texture,&rd,&td,nullptr),"cloud noise sampler");
 }
 #endif
+// Wind and time of the rain.
+static Fall fallFor(State& s,const SeaFrame& r){
+    Fall f{};
+    // Gusts come and go unevenly, and the wind keeps turning a little.
+    const float t=r.time;
+    const float gust=std::fmax(.25f,1.f+.42f*std::sin(.53f*t+1.7f*std::sin(.21f*t))+.24f*std::sin(1.31f*t+1.1f*std::sin(.37f*t))+.13f*std::sin(2.9f*t));
+    const float veer=.35f+.30f*std::sin(.17f*t)+.20f*std::sin(.47f*t+2.f),mean=4.f*(2.f+9.5f*r.storm),wind=mean*gust;
+    f.speed=make_float3(wind*std::cos(veer),0.f,wind*std::sin(veer));f.time=t;f.shutter=1.f/75.f;
+    f.wild=std::fmin(1.1f,.14f+.82f*r.storm);
+    s.lean+=((wind/31.f)-s.lean)*std::fmin(1.f,r.delta*2.f);s.gale=std::fmin(1.f,mean/50.f)*std::fmin(1.4f,gust);
+    s.blownX+=double(f.speed.x)*r.delta;s.blownZ+=double(f.speed.z)*r.delta;
+    f.gone=make_float3(float(s.blownX),0.f,float(s.blownZ));
+    f.shift=make_float3(float(std::fmod(s.blownX,double(SeaL))),0.f,float(std::fmod(s.blownZ,double(SeaL))));
+    if(!r.reset&&r.delta>0.f){
+        float v[3];for(int i=0;i<3;i++)v[i]=(r.cam.eye[i]-r.prev.eye[i])/r.delta;
+        const float l=std::sqrt(v[0]*v[0]+v[1]*v[1]+v[2]*v[2]);
+        if(l<200.f){const float k=l>40.f?40.f/l:1.f;f.ride=make_float3(v[0]*k,v[1]*k,v[2]*k);}
+    }
+    return f;
+}
 // Clouds and fog for this picture. Nothing is made before the first use.
 static Air airFor(State& s,const SeaFrame& r){
     // Fog rolls in and thins out over a second or two.
     const float goal=float(r.look.mist);
     s.mist=r.reset||r.delta<=0.f?goal:goal>s.mist?std::fmin(goal,s.mist+.02f):std::fmax(goal,s.mist-.02f);
-    if(!r.look.clouds&&s.mist<=0.f){s.painted=false;return Air{};}
+    // The moon fades in and out. Its clouds need new light at once.
+    const float rise=r.look.moon?1.f:0.f;
+    s.moon=r.reset||r.delta<=0.f?rise:rise>s.moon?std::fmin(rise,s.moon+.025f):std::fmax(rise,s.moon-.025f);
+    if((r.look.moon>0)!=(s.moonWas>0)&&r.hour>1.25f)s.painted=false;
+    s.moonWas=r.look.moon;
+    // Rain starts and stops over about two seconds. Wood takes longer to dry.
+    const float pour=float(r.look.rain);
+    s.rain=r.reset||r.delta<=0.f?pour:pour>s.rain?std::fmin(pour,s.rain+.02f):std::fmax(pour,s.rain-.02f);
+    const float soak=std::fmin(1.f,s.rain);
+    s.wet=r.reset?soak:soak>s.wet?std::fmin(soak,s.wet+r.delta*.25f):std::fmax(soak,s.wet-r.delta*.05f);
+    if(!r.look.clouds&&s.mist<=0.f&&s.rain<=0.f){s.painted=false;return Air{};}
     const dim3 b(8,8,1);
     if(!s.shape){
         alloc(s.fixed,s.shape,size_t(ShapeN)*ShapeN*ShapeN,"cloud noise");alloc(s.fixed,s.detail,size_t(DetailN)*DetailN*DetailN,"cloud noise");
@@ -1046,8 +1095,9 @@ static Air airFor(State& s,const SeaFrame& r){
         noiseTexture(s.shapeArray,s.shapes,s.shape,ShapeN);noiseTexture(s.detailArray,s.details,s.detail,DetailN);
 #endif
     }
-    Air a=weather(r.hour,r.storm,r.time);
+    Air a=weather(r.hour,r.storm,r.time,s.moon);
     a.shape=s.shapes;a.detail=s.details;a.mist=s.mist;a.clouds=r.look.clouds;
+    a.rain=s.rain;a.veil=s.mist>0.f||s.rain>0.f;a.cover+=.07f*s.rain;if(a.part>0.f)a.part+=.09f*s.rain;a.lean=s.lean;a.gale=s.gale;a.sweep=make_float3(float(s.blownX),0.f,float(s.blownZ));
     if(!a.clouds){s.painted=false;return a;}
     if(!s.dome){alloc(s.fixed,s.dome,size_t(DomeW)*DomeH,"sky map");alloc(s.fixed,s.soft,SoftW*SoftH+1+SoftW,"blurred sky map");}
     a.dome=s.dome;a.soft=s.soft;
@@ -1055,7 +1105,7 @@ static Air airFor(State& s,const SeaFrame& r){
     else paintDome<<<dim3((DomeW/4+7)/8,(DomeH/4+7)/8),b>>>(a,s.dome,int(r.index&15u),16,.5f,r.index);
     s.painted=true;
     softenDome<<<dim3(SoftW/8,(SoftH+7)/8),b>>>(s.dome,s.soft);
-    sumDome<<<1,SoftW+1>>>(s.soft);
+    sumDome<<<1,SoftW+1>>>(a,s.dome,s.soft);
     return a;
 }
 static Mood moodAt(float hour){
@@ -1114,8 +1164,17 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
     c.jx0=s->jitter.x;c.jy0=s->jitter.y;s->jitter=make_float2(c.jx,c.jy);
     c.m=moodAt(r.hour);
     stages.start();
+    const Fall fall=fallFor(*s,r);
     c.air=airFor(*s,r);
+    c.rain=fall;c.rain.amount=s->rain;c.rain.wet=s->wet;
     if(c.air.clouds){c.m.low=c.air.low;c.m.top=make_float3(.5f*(c.air.low.x+c.air.high.x),.5f*(c.air.low.y+c.air.high.y),.5f*(c.air.low.z+c.air.high.z));}
+    c.moonDir=MoonWay;
+    if(s->moon>0.f&&r.hour>.55f){
+        const float night=std::fmin(1.f,std::fmax(0.f,(r.hour-.55f)/1.25f)),up=s->moon*night*night*(3.f-2.f*night),big=r.look.moon==2?1.f:0.f;
+        s->moonSize+=((r.look.moon==2?.040f:.0113f)-s->moonSize)*(r.reset||r.delta<=0.f||s->moonSize==0.f?1.f:.08f);
+        c.moon=make_float3(.62f*up,.76f*up,1.f*up);c.moonWide=s->moonSize;c.moonFull=(.78f-.06f*big)*std::fmin(1.f,1.25f*up);
+        if(!c.air.clouds){c.m.cloudy*=1.f-.85f*up;c.m.top=make_float3(c.m.top.x*(1.f-.25f*up),c.m.top.y*(1.f-.10f*up),c.m.top.z*(1.f+.15f*up));}
+    }
     stages.mark("draw  clouds");
     // The lighthouse keeps its distance, like a real one you have yet to reach.
     c.lampAt=c.eye+make_float3(-262.f*.96f,0.f,-262.f*.28f);c.lampAt.y=SeaDepth+76.f;
@@ -1192,7 +1251,7 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
                 alloc(s->screen,w.count,2*Lines+1,"queue lengths");
             }
             auto empty=[&](int first,int count){for(int i:{first,first+int(Lines)})check(cudaMemsetAsync(w.count+i,0,count*sizeof(unsigned)),"queue lengths");};
-            const bool lamp=p.m.lamp.x>0.f;
+            const bool lamp=p.m.lamp.x>0.f||p.moon.x>0.f;
             const dim3 crew(1024);const int each=128;        // more would only wait outside
             auto walk=[&]{
                 check(cudaMemsetAsync(w.count,0,(2*Lines+1)*sizeof(unsigned)),"queue lengths");
@@ -1230,8 +1289,13 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
                 settle<true><<<g,b>>>(p,q,e,k);
             }
         }else for(int k=0;k<p.spp;k++){
-            resample<false><<<g,b>>>(s->f,p,scene,flow,q,k);
-            resample<true><<<g,b>>>(s->f,p,scene,flow,q,k);
+            if(p.m.lamp.x>0.f||p.moon.x>0.f){
+                resample<false,true><<<g,b>>>(s->f,p,scene,flow,q,k);
+                resample<true,true><<<g,b>>>(s->f,p,scene,flow,q,k);
+            }else{
+                resample<false,false><<<g,b>>>(s->f,p,scene,flow,q,k);
+                resample<true,false><<<g,b>>>(s->f,p,scene,flow,q,k);
+            }
         }
         stages.mark(v.tuned?"draw  share paths":"draw  light paths");
         developPath<<<g,b>>>(s->f,p,q,s->image);
@@ -1244,7 +1308,7 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
     }else if(v.tuned)traceSea<<<g,b>>>(s->f,c,quick,s->hits,s->image);
     else traceSea<<<g,b>>>(s->f,c,scene,s->hits,s->image);
     stages.mark(set.path?"draw  develop":"draw  fast light");
-    if(c.air.mist>0.f){addMist<<<g,b>>>(c,s->image);stages.mark("draw  fog");}
+    if(c.air.veil){addMist<<<g,b>>>(c,s->image);stages.mark("draw  fog");}
     s->lastPath=set.path;
     check(cudaMemsetAsync(s->spray,0,sizeof(unsigned)*size_t(w)*h),"clear spray");
     splatSpray<<<blocks(sea.cap),NT>>>(c,make_float3(0,0,0),sea.foamPos,sea.foamVel,sea.cap,s->image,s->spray);
@@ -1274,7 +1338,23 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
     if(!done&&w==r.w&&h==r.h)resolveSea<<<g,b>>>(c,scene,s->hits,s->image,s->spray,s->history,s->resolved);
     else if(!done)check(cudaMemcpyAsync(s->resolved,s->history,sizeof(float4)*size_t(r.w)*r.h,cudaMemcpyDeviceToDevice),"keep the last picture");
     screen.sharp=done?.18f:c.still>0?.35f:.85f;
-    present<<<full,b>>>(screen,s->resolved,s->pixels);
+    Veil veil{};
+    if(c.rain.amount>0.f){
+        stages.mark(done?"draw  DLSS":"draw  smooth and show");
+        const size_t n=size_t(r.w)*r.h;
+        if(!s->cover){alloc(s->screen,s->cover,n,"rain");alloc(s->screen,s->lit,n,"rain light");}
+        veil.cover=s->cover;veil.lit=s->lit;veil.image=s->image;veil.iw=w;veil.ih=h;
+        check(cudaMemsetAsync(s->cover,0,n*sizeof(unsigned)),"clear rain");check(cudaMemsetAsync(s->lit,0,n*sizeof(unsigned)),"clear rain");
+        const float share=c.rain.amount>1.f?.35f+.65f*(c.rain.amount-1.f):.35f*c.rain.amount;
+        const int drops[3]={6000,46000,140000};
+        for(int k=0;k<3;k++){
+            const int count=int(drops[k]*share),pieces=k==0?24:k==1?3:1;
+            if(count)rainAir<<<blocks(count*pieces),NT>>>(screen,veil,k,count,pieces);
+            stages.mark(k==0?"draw  rain, close":k==1?"draw  rain, middle":"draw  rain, far");
+        }
+        check(cudaGetLastError(),"rain");
+    }
+    present<<<full,b>>>(screen,s->resolved,veil,s->pixels);
     check(cudaGetLastError(),"draw");
     stages.mark(done?"draw  DLSS":"draw  smooth and show");
     std::swap(s->history,s->resolved);
