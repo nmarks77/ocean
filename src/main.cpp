@@ -43,7 +43,7 @@ struct Options {
     float yaw=3.36f,pitch=-.12f,height0=4.8f;
     wstring report,shot,film;  // film: one JPEG after another in a single file, 60 a second
     SeaQuality look;
-    int view=0,fine=8;bool boat=true,man=true;float range=34.f,row=0,turn=0;      // 0 follow, 1 in the stern, 2 through his eyes, 3 free
+    int view=0,fine=8;bool boat=true,man=true;float range=34.f,row=0,turn=0,lens=1;      // 0 follow, 1 in the stern, 2 through his eyes, 3 free
 };
 static const wchar_t* viewNames[]={L"Following the boat",L"Aboard",L"Through his eyes",L"Free camera"};
 static const wchar_t* cloudNames[]={L"Clouds off",L"Clouds",L"Extreme clouds"};
@@ -253,8 +253,8 @@ public:
         if(!opt.boat)return;
         wchar_t self[MAX_PATH]{};GetModuleFileNameW(nullptr,self,MAX_PATH);
         fs::path dir=fs::path(self).parent_path()/L"models";
-        const MeshModel b=meshLoad((dir/L"Rowboat.glb").wstring(),decodePicture,4096),l=meshLoad((dir/L"Lighthouse.glb").wstring(),decodePicture,2048),
-                        k=meshLoad((dir/L"Island.glb").wstring(),decodePicture,2048);
+        const MeshModel b=meshLoad((dir/L"Rowboat.glb").wstring(),decodePicture,4096),l=meshLoad((dir/L"Lighthouse.glb").wstring(),decodePicture,4096),
+                        k=meshLoad((dir/L"Island.glb").wstring(),decodePicture,4096);
         MeshModel man;boat.load(b);
         if(opt.man){man=meshLoad((dir/L"OldMan.glb").wstring(),decodePicture,4096);keeper.load(man,boat);meshBend(man,keeper.bones);}
         const MeshModel* all[4]={&b,&l,&k,opt.man?&man:nullptr};models=modelsCreate(all);
@@ -388,13 +388,13 @@ public:
             float3 e=make_float3(p.o.x+p.ax.x*q.x+p.ay.x*q.y+p.az.x*q.z,p.o.y+p.ax.y*q.x+p.ay.y*q.y+p.az.y*q.z,p.o.z+p.ax.z*q.x+p.ay.z*q.y+p.az.z*q.z);
             c.eye[0]=e.x;c.eye[1]=e.y;c.eye[2]=e.z;
             const float3* from[]={&look,&s,&u};float* to[]={c.fwd,c.right,c.up};for(int i=0;i<3;i++){to[i][0]=from[i]->x;to[i][1]=from[i]->y;to[i][2]=from[i]->z;}
-            c.focus=.62f*std::max(float(w),h*1.6f);return c;
+            c.focus=.62f*opt.lens*std::max(float(w),h*1.6f);return c;
         }
         float a=std::cos(yaw),b=std::sin(yaw),p=std::cos(pitch),q=std::sin(pitch);
         float fw[]={a*p,q,b*p},r[]={-b,0,a},u[]={-a*q,p,-b*q};
         for(int i=0;i<3;i++){c.fwd[i]=fw[i];c.right[i]=r[i];c.up[i]=u[i];}
         c.eye[0]=float(camX);c.eye[1]=eyeY;c.eye[2]=float(camZ);   // moveCamera keeps these small
-        c.focus=.62f*std::max(float(w),h*1.6f);return c;
+        c.focus=.62f*opt.lens*std::max(float(w),h*1.6f);return c;
     }
     void save(const uchar4* pixels,const wstring& name){
         std::vector<uchar4> a(size_t(w)*h);
@@ -515,7 +515,7 @@ public:
         double mean=0;for(double a:all)mean+=a;mean/=all.size();
         auto h0=seaHealth(sea);
         cudaDeviceProp d{};cudaGetDeviceProperties(&d,0);
-        log<<"Ocean 2.0    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
+        log<<"Ocean 2.1    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
            <<fs::path(describe(opt.look,view.status)).string()<<"\n"<<"Optimization "<<(opt.tuned?"on":"off")<<"\n"
            <<sea.count<<" particles    "<<(seaBytes(sea)+seaBytes(zone)+viewBytes(view)+modelsBytes(models))/1048576.<<" MiB\n"
            <<"Mean ms    water and surface "<<physics/opt.frames<<"    drawing "<<draw/opt.frames<<"    frame "<<mean<<"    p95 "<<all[size_t(all.size()*.95)]<<"\n"
@@ -724,6 +724,7 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
             else if(k==L"--capture")o.shot=next();
             else if(k==L"--film")o.film=next();
             else if(k==L"--hurry")o.look.hurry=std::stof(next());
+            else if(k==L"--lens")o.lens=std::clamp(std::stof(next()),.5f,8.f);       // a longer lens for pictures
             else throw std::runtime_error("Unknown option");
         }
         LocalFree(a);

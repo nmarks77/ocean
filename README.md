@@ -4,10 +4,11 @@ Row an old man and his wooden boat through an endless storm. Every wave near you
 
 ![An old man rows a wooden boat over storm waves at dusk. Under a dark ceiling of cloud, towers of cloud glow red at the horizon behind a lighthouse, and lightning goes off inside one of them.](docs/storm.webp)
 
-*Path traced in real time on an RTX 4090, with Extreme clouds. Watch it in full: [dusk](docs/storm.mp4), [moonlit night](docs/night.mp4).*
+*Path traced in real time on an RTX 4090, with Extreme clouds. Watch it in full: [dusk](docs/storm.mp4), [moonlit night](docs/night.mp4). The film and some of the pictures below are from before version 2.1 and show the old island.*
 
 | | |
 | --- | --- |
+| ![The lighthouse and cottage on their cliff at dusk, dark against glowing clouds. The lamp is lit and stone steps lead down to the water.](docs/island_dusk.jpg) | ![The island by day through a long lens: a rocky cliff with grass on top, boulders around it, and steps that end in the waves.](docs/island_day.jpg) |
 | ![The old man from the stern seat at dusk, dark against an orange horizon with red cloud towers.](docs/dusk.jpg) | ![By day the sun lights the lighthouse. White cloud towers stand along the horizon below a layer of low cloud.](docs/day.jpg) |
 | ![At night the moon stands between low clouds and cloud towers with bright rims, and draws a silver path on the sea.](docs/night.jpg) | ![He rows through a downpour. A wave breaks in front of the boat and the lighthouse fades into the rain.](docs/rain.jpg) |
 | ![He rows towards a breaking wave on a gray day, with the lighthouse on its rock behind it.](docs/rowing.jpg) | ![The old man seen from the stern seat, leaning forward with both oar handles, while a wave breaks behind the bow.](docs/stern.jpg) |
@@ -20,7 +21,7 @@ Ocean grew out of [Dam Break](https://github.com/nmarks77/dam-break) and is a st
 
 This is a Windows x64 source project.
 
-- Use an NVIDIA RTX GPU. The build targets compute capability 8.9 (RTX 40 series) with `sm_89` machine code and `compute_89` PTX. Older GPUs need a different target in [environment.cmd](src/environment.cmd) and are untested. The default settings use about 3.4 GB of GPU memory, or 5.3 GB with Optimization and Extreme clouds on. Only an RTX 4090 has been tested.
+- Use an NVIDIA RTX GPU. The build targets compute capability 8.9 (RTX 40 series) with `sm_89` machine code and `compute_89` PTX. Older GPUs need a different target in [environment.cmd](src/environment.cmd) and are untested. The default settings use about 4.7 GB of GPU memory, or 6.7 GB with Optimization and Extreme clouds on. Only an RTX 4090 has been tested.
 - Install Visual Studio 2022 Build Tools with **Desktop development with C++**, the Windows SDK and the CUDA Toolkit. Tested with CUDA 12.6. Set `CUDA_PATH` if the toolkit is outside the default location.
 - Get the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) separately, with its Git LFS files, and review its license. Keep it outside this repository. The build needs it, even if you play with DLSS off.
 
@@ -72,7 +73,7 @@ Measured on an RTX 4090 at 2560 x 1440 while rowing in the Rough setting. Path t
 | Path tracing | 5 cm | 21 fps | 34 fps |
 | Path tracing off, DLSS off | 6.3 cm | 58 fps | 68 fps |
 
-The first row was measured with version 1.9, Extreme clouds with 2.0 and the others with 1.6. The old man costs 1 to 3 fps while the camera follows the boat. The view through his eyes is slower, about 31 fps with Optimization. Clouds take about 0.5 ms per frame, Extreme clouds 1.4 ms, rain about 0.5 ms and fog about 0.3 ms. The moon costs too little to tell apart from the difference between runs.
+The first row was measured with version 1.9, Extreme clouds with 2.0 and the others with 1.6. The scanned island in 2.1 adds about 0.3 ms per frame to path tracing while it is in the distance. The old man costs 1 to 3 fps while the camera follows the boat. The view through his eyes is slower, about 31 fps with Optimization. Clouds take about 0.5 ms per frame, Extreme clouds 1.4 ms, rain about 0.5 ms and fog about 0.3 ms. The moon costs too little to tell apart from the difference between runs.
 
 Optimization starts off. Press **O** to switch it on. It keeps the fine water only near the surface, skips empty air and models that a ray cannot hit, and runs the path tracer as a row of small programs instead of a big one. The light is the same, but the waves and spray around the boat do not match exactly.
 
@@ -85,6 +86,7 @@ Optimization starts off. Press **O** to switch it on. It keeps the fine water on
 - **The foam** near the boat is bubbles inside the water that light passes through.
 - **The clouds** are a ray-marched layer between about 600 and 2200 m, lit by the sun or moon. Stronger storms close the sky. They are painted into a map of the whole sky, a sixteenth of it per frame. Water reflections and daylight read the same map, so clouds cost little.
 - **The Extreme clouds** are towers up to 10 km high, 25 to 45 km away. They are piled up once from about 400,000 balls, and billows are carved out of them while rays walk through. The air has its own colour: blue light scatters out of it first, so a low sun turns red and the tops still glow after it has set. By day the sun lights the boat directly. From a rough sea upwards a dark ceiling moves in overhead, open towards the lighthouse, and from dusk on lightning goes off inside the towers. See Schneider and Vos, [The Real-time Volumetric Cloudscapes of Horizon Zero Dawn](https://www.guerrilla-games.com/read/the-real-time-volumetric-cloudscapes-of-horizon-zero-dawn), and Hillaire, [A Scalable and Production Ready Sky and Atmosphere Rendering Technique](https://doi.org/10.1111/cgf.14050).
+- **The island** is photoscanned rock: a real sea cliff, bent into a closed shore. The boulders take their shape and surface from the same scan. The tide line, barnacles, seaweed, grass, steps and landing are generated on top. The lighthouse and cottage are modelled and weathered in code.
 - **The fog** lies on the water and drifts in banks. The lighthouse beams show up where they cross it.
 - **The moon** stands to the left of the lighthouse. Clouds drift across it, glow at their edges and dim its light on the sea. It lights the foam, wood, fog and rain, and leaves a glittering path on the waves.
 - **The rain** follows the wind, which gusts, turns and swirls. It crosses the sea in sheets and blows harder in a stronger storm. Wood and stone get dark and glossy when wet.
@@ -107,7 +109,7 @@ This is a visual simulation, not a tool for engineering or navigation.
 
 ## Models
 
-The boat, lighthouse and island are in [models](models) as `.glb` files with their Blender sources. The old man is a `.glb` only, with his skeleton and in his seated coat. To change one, export it from Blender under the same name and build again. The boat needs a closed mesh with `Physics` in its name, the lighthouse needs an empty called `Lamp_Centre`, and the old man needs his bones under their present names. Textures must be square, 4096 or smaller, in powers of two.
+The game loads the `.glb` files in [models](models). They open in Blender with their textures. The boat and lighthouse also have a `.blend` with the separate parts, without textures. `Island.blend` is still the old rock from before 2.1. The old man has his skeleton and wears his seated coat. To change one, export it from Blender under the same name and build again. The boat needs a closed mesh with `Physics` in its name, the lighthouse needs an empty called `Lamp_Centre`, and the old man needs his bones under their present names. Textures must be square, 4096 or smaller, in powers of two.
 
 ## Source guide
 
@@ -126,8 +128,8 @@ The boat, lighthouse and island are in [models](models) as `.glb` files with the
 
 `src\build\Ocean.exe --check --report check.txt` runs the built-in checks for every storm level, water quality and light setting. It takes a few minutes.
 
-`src\build\Ocean.exe --bench --width 1920 --height 1080 --warmup 600 --frames 480 --film clip.mjpeg` films 8 seconds at 60 frames per second. The other options, such as `--extreme`, `--hour 1` or `--storm 4`, set the scene. The file is a row of JPEG pictures, which FFmpeg can turn into a video.
+`src\build\Ocean.exe --bench --width 1920 --height 1080 --warmup 600 --frames 480 --film clip.mjpeg` films 8 seconds at 60 frames per second. The other options, such as `--extreme`, `--hour 1`, `--storm 4` or `--lens 2` for a longer lens, set the scene. The file is a row of JPEG pictures, which FFmpeg can turn into a video.
 
 ## License
 
-The original project code, models and documentation use the [MIT License](LICENSE). This repository contains no third-party SDKs, runtime DLLs or prebuilt executables. External dependencies retain their own licenses. The old man's body started from the base mesh of [MakeHuman](http://www.makehumancommunity.org), which is CC0. Before distributing a compiled build, review NVIDIA's redistribution, notice and attribution terms.
+The original project code, models and documentation use the [MIT License](LICENSE). This repository contains no third-party SDKs, runtime DLLs or prebuilt executables. External dependencies retain their own licenses. The old man's body started from the base mesh of [MakeHuman](http://www.makehumancommunity.org), which is CC0. The island's rock is [Coastal Cliff 02](https://polyhaven.com/a/coastal_cliff_02) from Poly Haven, also CC0. Before distributing a compiled build, review NVIDIA's redistribution, notice and attribution terms.
