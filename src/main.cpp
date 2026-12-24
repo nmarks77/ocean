@@ -41,11 +41,12 @@ struct Options {
     bool bench=false,check=false,profile=false;
     bool tuned=false;         // the Optimization switch
     float yaw=3.36f,pitch=-.12f,height0=4.8f;
-    wstring report,shot;
+    wstring report,shot,film;  // film: one JPEG after another in a single file, 60 a second
     SeaQuality look;
     int view=0,fine=8;bool boat=true,man=true;float range=34.f,row=0,turn=0;      // 0 follow, 1 in the stern, 2 through his eyes, 3 free
 };
 static const wchar_t* viewNames[]={L"Following the boat",L"Aboard",L"Through his eyes",L"Free camera"};
+static const wchar_t* cloudNames[]={L"Clouds off",L"Clouds",L"Extreme clouds"};
 static const wchar_t* mistNames[]={L"Fog off",L"Light fog",L"Thick fog"};
 static const wchar_t* rainNames[]={L"Rain off",L"Light rain",L"Downpour"};
 static const wchar_t* moonNames[]={L"Moon off",L"Moon",L"Big moon"};
@@ -202,11 +203,11 @@ public:
                 case 'F':if(boat.ready){fineWater(opt.fine==0?6:opt.fine==6?8:opt.fine==8?10:0);look(fineName());}break;
                 case 'O':optimize(!opt.tuned);look(opt.tuned?L"Optimization on":L"Optimization off");break;
                 case 'C':if(boat.ready){opt.view=(opt.view+1)%4;if(opt.view==2&&!keeper.ready)opt.view=3;aYaw=0;fresh=true;say(viewNames[opt.view]);}break;
-                case 'L':opt.hour=(opt.hour+1)%3;say(hours[opt.hour]);break;
-                case 'K':opt.look.clouds=!opt.look.clouds;look(opt.look.clouds?L"Clouds on":L"Clouds off");break;
+                case 'L':opt.hour=(opt.hour+1)%3;say(hourName());break;
+                case 'K':opt.look.clouds=(opt.look.clouds+1)%3;look(cloudNames[opt.look.clouds]);break;
                 case 'G':opt.look.mist=(opt.look.mist+1)%3;look(mistNames[opt.look.mist]);break;
                 case 'V':opt.look.rain=(opt.look.rain+1)%3;look(rainNames[opt.look.rain]);break;
-                case 'M':opt.look.moon=(opt.look.moon+1)%3;look(wstring(moonNames[opt.look.moon])+(opt.look.moon&&opt.hour==0?L".  It comes out at dusk and at night: press L":L""));break;
+                case 'M':opt.look.moon=(opt.look.moon+1)%3;look(wstring(moonNames[opt.look.moon])+(!opt.look.moon?L"":opt.look.clouds==2&&opt.hour<2?L".  With extreme clouds it comes out at night: press L":opt.hour==0?L".  It comes out at dusk and at night: press L":L""));break;
                 case 'Q':quality(opt.quality+1);break;
                 case 'P':case 'N':case 'B':case 'U':case 'Y':case VK_OEM_4:case VK_OEM_6:lightKey(a);break;
                 case 'H':help=!help;dirtyHud=true;break;
@@ -305,12 +306,12 @@ public:
             Graphics g(&bmp);g.SetSmoothingMode(SmoothingModeAntiAlias);g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);g.Clear(Color(0,0,0,0));
             auto text=[&](float x,float y,float size,bool bold,const wstring& t,BYTE alpha=235){
                 Font f(L"Segoe UI",size*k,bold?FontStyleBold:FontStyleRegular,UnitPixel);
-                const bool ink=hour<.55f;      // dark text on the pale day sky
+                const bool ink=hour<.55f&&opt.look.clouds<2;      // dark text on the pale day sky
                 SolidBrush d(ink?Color(BYTE(alpha*.45f),255,255,255):Color(BYTE(alpha*.55f),0,8,12)),b(ink?Color(alpha,26,38,42):Color(alpha,232,238,240));
                 g.DrawString(t.c_str(),-1,&f,PointF(x*k+k,y*k+k),&d);g.DrawString(t.c_str(),-1,&f,PointF(x*k,y*k),&b);
             };
             text(18,12,25,true,L"Ocean");
-            wstring s=wstring(moods[opt.mood].name)+L"    "+hours[opt.hour]+(opt.look.clouds?L"    Clouds":L"")+(opt.look.moon&&opt.hour?wstring(L"    ")+moonNames[opt.look.moon]:wstring())+(opt.look.mist?wstring(L"    ")+mistNames[opt.look.mist]:wstring())+(opt.look.rain?wstring(L"    ")+rainNames[opt.look.rain]:wstring())+(paused?L"    Paused":L"");
+            wstring s=wstring(moods[opt.mood].name)+L"    "+hourName()+(opt.look.clouds?wstring(L"    ")+cloudNames[opt.look.clouds]:wstring())+(opt.look.moon&&opt.hour?wstring(L"    ")+moonNames[opt.look.moon]:wstring())+(opt.look.mist?wstring(L"    ")+mistNames[opt.look.mist]:wstring())+(opt.look.rain?wstring(L"    ")+rainNames[opt.look.rain]:wstring())+(paused?L"    Paused":L"");
             text(20,45,15,false,s);
             const float k2=boat.ready?19.f:0.f;
             if(help){
@@ -403,6 +404,23 @@ public:
         CLSID png;CLSIDFromString(L"{557cf406-1a04-11d3-9a73-0000f81ef32e}",&png);
         if(b.Save(name.c_str(),&png)!=Gdiplus::Ok)throw std::runtime_error("Could not save the picture");
     }
+    // One more picture for a film.
+    void film(const uchar4* pixels,std::ofstream& to){
+        std::vector<uchar4> a(size_t(w)*h);
+        cu(cudaMemcpy(a.data(),pixels,a.size()*4,cudaMemcpyDeviceToHost),"Reading the picture");
+        for(auto& c:a)std::swap(c.x,c.z);
+        Gdiplus::Bitmap b(w,h,w*4,PixelFormat32bppRGB,reinterpret_cast<BYTE*>(a.data()));
+        CLSID jpeg;CLSIDFromString(L"{557cf401-1a04-11d3-9a73-0000f81ef32e}",&jpeg);
+        ULONG fine=91;Gdiplus::EncoderParameters how;how.Count=1;CLSIDFromString(L"{1d5be4b5-fa4a-452d-9cdd-5db35105e7eb}",&how.Parameter[0].Guid);
+        how.Parameter[0].Type=4;how.Parameter[0].NumberOfValues=1;how.Parameter[0].Value=&fine;
+        IStream* s=nullptr;if(CreateStreamOnHGlobal(nullptr,TRUE,&s)!=S_OK)throw std::runtime_error("Could not film");
+        const bool ok=b.Save(s,&jpeg,&how)==Gdiplus::Ok;
+        HGLOBAL m=nullptr;STATSTG size{};
+        if(ok&&s->Stat(&size,STATFLAG_NONAME)==S_OK&&GetHGlobalFromStream(s,&m)==S_OK){to.write(static_cast<const char*>(GlobalLock(m)),std::streamsize(size.cbSize.QuadPart));GlobalUnlock(m);}
+        s->Release();
+        if(!ok||!to)throw std::runtime_error("Could not film");
+    }
+    const wchar_t* hourName()const{return opt.hour==0&&opt.look.clouds==2?L"Day":hours[opt.hour];}
     wstring shotName(){
         wchar_t* home=nullptr;size_t n=0;_wdupenv_s(&home,&n,L"USERPROFILE");
         fs::path dir=home?fs::path(home)/L"Pictures":fs::path(L".");free(home);
@@ -491,12 +509,13 @@ public:
         for(int i=0;i<opt.warmup;i++)tick(1.f/60,false);
         cudaDeviceSynchronize();
         double physics=0,draw=0;std::vector<double> all;const uchar4* p=nullptr;
-        for(int i=0;i<opt.frames;i++){double a=now();p=tick(1.f/60,true);physics+=physicsMs;draw+=drawMs;all.push_back((now()-a)*1000);}
+        std::ofstream reel;if(!opt.film.empty())reel.open(fs::path(opt.film),std::ios::binary);
+        for(int i=0;i<opt.frames;i++){double a=now();p=tick(1.f/60,true);physics+=physicsMs;draw+=drawMs;all.push_back((now()-a)*1000);if(reel.is_open())film(p,reel);}
         std::sort(all.begin(),all.end());
         double mean=0;for(double a:all)mean+=a;mean/=all.size();
         auto h0=seaHealth(sea);
         cudaDeviceProp d{};cudaGetDeviceProperties(&d,0);
-        log<<"Ocean 1.9    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
+        log<<"Ocean 2.0    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
            <<fs::path(describe(opt.look,view.status)).string()<<"\n"<<"Optimization "<<(opt.tuned?"on":"off")<<"\n"
            <<sea.count<<" particles    "<<(seaBytes(sea)+seaBytes(zone)+viewBytes(view)+modelsBytes(models))/1048576.<<" MiB\n"
            <<"Mean ms    water and surface "<<physics/opt.frames<<"    drawing "<<draw/opt.frames<<"    frame "<<mean<<"    p95 "<<all[size_t(all.size()*.95)]<<"\n"
@@ -612,10 +631,10 @@ public:
         // Clouds and fog at every time of day, in both renderers.
         for(int at=0;at<3;at++){
             opt.hour=at;hour=float(at);
-            for(int clouds=0;clouds<2;clouds++)for(int mist=0;mist<3;mist++){
+            for(int clouds=0;clouds<3;clouds++)for(int mist=0;mist<3;mist++){
                 double b[2];
                 for(int path=0;path<2;path++){
-                    opt.look=SeaQuality{};opt.look.clouds=clouds!=0;opt.look.mist=mist;opt.look.path=path!=0;opt.look.dlss=1;opt.look.rr=path!=0;
+                    opt.look=SeaQuality{};opt.look.clouds=clouds;opt.look.mist=mist;opt.look.path=path!=0;opt.look.dlss=1;opt.look.rr=path!=0;
                     opt.tuned=path&&mist==1;fresh=true;
                     const uchar4* p=nullptr;for(int i=0;i<24;i++)show(p=tick(1.f/60,false));
                     b[path]=light(p);
@@ -625,31 +644,31 @@ public:
             }
         }
         // Rain in both renderers, at every size it can be drawn, with everything else on.
-        for(int at=0;at<3;at++)for(int rain=1;rain<3;rain++)for(int full=0;full<2;full++){
+        for(int at=0;at<3;at++)for(int rain=1;rain<3;rain++)for(int full=0;full<3;full++){
             opt.hour=at;hour=float(at);double b[2];
             for(int path=0;path<2;path++){
-                opt.look=SeaQuality{};opt.look.rain=rain;opt.look.clouds=full!=0;opt.look.mist=full;opt.look.path=path!=0;opt.look.dlss=path?1:0;opt.look.rr=path!=0;
+                opt.look=SeaQuality{};opt.look.rain=rain;opt.look.clouds=full;opt.look.mist=full?1:0;opt.look.path=path!=0;opt.look.dlss=path?1:0;opt.look.rr=path!=0;
                 opt.tuned=path!=0;fresh=true;
                 const uchar4* p=nullptr;for(int i=0;i<24;i++)show(p=tick(1.f/60,false));
                 b[path]=light(p);
             }
-            log<<fs::path(hours[at]).string()<<"    rain "<<rain<<(full?" with clouds and fog":"")<<"    brightness "<<b[0]<<" fast, "<<b[1]<<" path traced"<<std::endl;
+            log<<fs::path(hours[at]).string()<<"    rain "<<rain<<(full==2?" with extreme clouds and fog":full?" with clouds and fog":"")<<"    brightness "<<b[0]<<" fast, "<<b[1]<<" path traced"<<std::endl;
             if(!(b[0]>2&&b[1]>2&&b[0]<250&&b[1]<250)||std::abs(b[0]-b[1])>.25*b[0]+4)throw std::runtime_error("Rain broke the picture");
         }
         // The moon with and without clouds, alone and with all the weather there is.
-        for(int at=0;at<3;at++)for(int moon=1;moon<3;moon++)for(int full=0;full<3;full++){
+        for(int at=0;at<3;at++)for(int moon=1;moon<3;moon++)for(int full=0;full<4;full++){
             opt.hour=at;hour=float(at);double b[2];
             for(int path=0;path<2;path++){
-                opt.look=SeaQuality{};opt.look.moon=moon;opt.look.clouds=full>0;opt.look.mist=opt.look.rain=full==2?2:0;opt.look.path=path!=0;opt.look.dlss=1;opt.look.rr=path!=0;
+                opt.look=SeaQuality{};opt.look.moon=moon;opt.look.clouds=full==3?2:full>0;opt.look.mist=opt.look.rain=full==2?2:0;opt.look.path=path!=0;opt.look.dlss=1;opt.look.rr=path!=0;
                 opt.tuned=path&&full!=1;fresh=true;
                 const uchar4* p=nullptr;for(int i=0;i<24;i++)show(p=tick(1.f/60,false));
                 b[path]=light(p);
             }
-            log<<fs::path(hours[at]).string()<<"    moon "<<moon<<(full==2?" with clouds, fog and rain":full?" with clouds":"")<<"    brightness "<<b[0]<<" fast, "<<b[1]<<" path traced"<<std::endl;
+            log<<fs::path(hours[at]).string()<<"    moon "<<moon<<(full==3?" with extreme clouds":full==2?" with clouds, fog and rain":full?" with clouds":"")<<"    brightness "<<b[0]<<" fast, "<<b[1]<<" path traced"<<std::endl;
             if(!(b[0]>2&&b[1]>2&&b[0]<250&&b[1]<250)||std::abs(b[0]-b[1])>.25*b[0]+4)throw std::runtime_error("The moon broke the picture");
         }
         opt.hour=0;hour=0;opt.tuned=false;opt.look=SeaQuality{};opt.look.path=opt.look.rr=true;opt.look.dlss=1;
-        mood(4);for(int i=0;i<240;i++){if(i%20==19)opt.look.clouds=!opt.look.clouds;if(i%30==29)opt.look.mist=(opt.look.mist+1)%3;if(i%25==24)opt.look.rain=(opt.look.rain+1)%3;if(i%35==34)opt.look.moon=(opt.look.moon+1)%3;if(i%80==79)opt.hour=(opt.hour+1)%3;show(tick(1.f/60,false));}
+        mood(4);for(int i=0;i<240;i++){if(i%20==19)opt.look.clouds=(opt.look.clouds+1)%3;if(i%30==29)opt.look.mist=(opt.look.mist+1)%3;if(i%25==24)opt.look.rain=(opt.look.rain+1)%3;if(i%35==34)opt.look.moon=(opt.look.moon+1)%3;if(i%80==79)opt.hour=(opt.hour+1)%3;show(tick(1.f/60,false));}
         verify("switching clouds, fog and light in a monster storm");opt.hour=0;hour=0;
         w=1000;h=620;for(int i=0;i<4;i++)show(tick(1.f/60,false));
         if(!view.status.neural)throw std::runtime_error("DLSS stopped after a resize");
@@ -684,7 +703,8 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
             else if(k==L"--turn")o.turn=std::stof(next());
             else if(k==L"--fine"){o.fine=std::stoi(next());if(o.fine!=0&&o.fine!=6&&o.fine!=8&&o.fine!=10)throw std::runtime_error("--fine takes 0, 6, 8 or 10");}
             else if(k==L"--optimize")o.tuned=true;
-            else if(k==L"--clouds")o.look.clouds=true;
+            else if(k==L"--clouds")o.look.clouds=1;
+            else if(k==L"--extreme")o.look.clouds=2;
             else if(k==L"--fog")o.look.mist=std::clamp(std::stoi(next()),0,2);
             else if(k==L"--rain")o.look.rain=std::clamp(std::stoi(next()),0,2);
             else if(k==L"--moon")o.look.moon=std::clamp(std::stoi(next()),0,2);
@@ -702,6 +722,8 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
             else if(k==L"--clarity")o.look.clarity=std::clamp(std::stof(next()),.4f,3.f);
             else if(k==L"--report")o.report=next();
             else if(k==L"--capture")o.shot=next();
+            else if(k==L"--film")o.film=next();
+            else if(k==L"--hurry")o.look.hurry=std::stof(next());
             else throw std::runtime_error("Unknown option");
         }
         LocalFree(a);

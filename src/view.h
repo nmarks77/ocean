@@ -10,13 +10,14 @@ struct SeaQuality {
     int dlss=0;               // 0 off, 1 quality, 2 balanced, 3 performance, 4 DLAA
     bool rr=false;            // Ray Reconstruction, needs path tracing and DLSS
     float clarity=1.f;        // how far you can see into the water
-    bool clouds=false;        // volumetric clouds
+    int clouds=0;             // volumetric clouds: 0 off, 1 a layer of them, 2 towers on the horizon, real air and lightning
     int mist=0;               // sea fog: 0 off, 1 light, 2 thick
     int moon=0;               // 0 off, 1 moon, 2 a big one. Rises at dusk
     int rain=0;               // 0 off, 1 light, 2 downpour
     bool plain=false;         // tests only: no path sharing
     int friends=0;            // tests only: neighbours to share paths with, 0 picks
     bool raw=false;           // tests only: skip the noise filter
+    float hurry=1.f;          // tests only: clouds this many times faster
 };
 struct SeaStatus {int w=0,h=0;bool neural=false;std::string problem;};
 struct MeshModel;struct SeaModels;         // models that live on the graphics card

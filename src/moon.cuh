@@ -1,6 +1,6 @@
 // The moon. Its disc and halo are drawn into the sky, and it lights the scene
 // like a second lamp that is infinitely far away. Clouds thin all of it.
-DEV float moonOpen(const Shot& s){return s.air.clouds?mixf(.16f,1.f,s.air.soft[SoftW*SoftH].w):1.f;}   // share that gets through to the sea
+DEV float moonOpen(const Shot& s){return s.air.clouds?mixf(s.sunny?0.f:.16f,1.f,s.air.soft[SoftW*SoftH].w):1.f;}   // share that gets through to the sea
 DEV float3 moonLight(const Shot& s){return s.moon*moonOpen(s);}
 // Seas of the moon as soft patches that run into each other: x to the right, y up,
 // size, stretch, depth.
@@ -29,6 +29,7 @@ DEV float moonFace(float x,float y){
 }
 // Glow of thin cloud and damp air around it. Wide and smooth enough for reflections.
 DEV float3 moonHalo(const Shot& s,float3 d,float open){
+    if(s.sunny)return make_float3(0.f,0.f,0.f);
     const float c=dot3(d,s.moonDir),away=sqrtf(fmaxf(0.f,2.f-2.f*c)),damp=fminf(2.f,s.air.mist+.5f*s.air.rain);
     const float near=fmaxf(0.f,away-s.moonWide*.9f);
     const float g=.110f*expf(-near/(.018f+.010f*damp))+.030f*expf(-near/.085f)+(.0085f+.006f*damp)*expf(-near/.34f);
@@ -36,7 +37,7 @@ DEV float3 moonHalo(const Shot& s,float3 d,float open){
 }
 // Everything behind the clouds: moon and stars. Only for rays from the eye.
 DEV float3 beyondClouds(const Shot& s,float3 d){
-    if(s.moon.x<=0.f||d.y<=-.01f)return make_float3(0.f,0.f,0.f);
+    if(s.moon.x<=0.f||s.sunny||d.y<=-.01f)return make_float3(0.f,0.f,0.f);
     const float open=s.air.clouds?domeRead(s.air.dome,DomeW,DomeH,d).w:1.f;
     float3 c=moonHalo(s,d,open);
     if(open<=.004f)return c;

@@ -8,10 +8,15 @@
 #include "dlss.h"
 #endif
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <chrono>
 #include <cstring>
+#include <future>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -291,6 +296,9 @@ struct Mood {                 // everything that changes between day and night
     float cloudy,fog,grain,drops,swing;
 };
 #include "clouds.cuh"
+#include "towers.h"
+#include "towers.cuh"
+#include "extreme.h"
 #include "rain.cuh"
 struct Shot {
     int w,h;
@@ -311,6 +319,7 @@ struct Shot {
     Fall rain;
     float3 moon,moonDir;          // its light, and the way to it
     float moonWide,moonFull;      // radius as an angle, brightness of the disc
+    bool sunny;                   // extreme clouds only: it is the sun, whose disc and glow are in the sky map already
 };
 DEV float hash2(int x,int y){return float(hashi(unsigned(x)*73856093u^unsigned(y)*19349663u)>>8)*(1.f/16777216.f);}
 DEV float noise(float x,float y){
@@ -772,6 +781,7 @@ struct State {
     cudaArray_t shapeArray=nullptr,detailArray=nullptr;
 #endif
     bool painted=false;float mist=0.f;
+    Extreme extreme;                                  // the extreme clouds, empty until first used
     float moonSize=0.f;
     float moon=0.f;int moonWas=0;                     // how much of the moon is up
     float rain=0.f,wet=0.f;                           // what falls now, and how soaked things are
@@ -1088,6 +1098,127 @@ static void noiseTexture(cudaArray_t& array,cudaTextureObject_t& texture,unsigne
     check(cudaCreateTextureObject(&texture,&rd,&td,nullptr),"cloud noise sampler");
 }
 #endif
+#ifndef SEA_CPU
+// A block of data as a texture that repeats sideways but not upwards. Its rows run x, z, y.
+template<class T>static void towerTexture(cudaArray_t& array,cudaTextureObject_t& texture,const void* from,int n,int high,bool host){
+    cudaMemcpy3DParms c{};c.extent=make_cudaExtent(n,n,high);
+    if(!array){cudaChannelFormatDesc format=cudaCreateChannelDesc<T>();check(cudaMalloc3DArray(&array,&format,c.extent),"cloud towers");}
+    c.srcPtr=make_cudaPitchedPtr(const_cast<void*>(from),n*sizeof(T),n,n);c.dstArray=array;c.kind=host?cudaMemcpyHostToDevice:cudaMemcpyDeviceToDevice;
+    check(cudaMemcpy3D(&c),"copy cloud towers");
+    if(texture)return;
+    cudaResourceDesc rd{};rd.resType=cudaResourceTypeArray;rd.res.array.array=array;
+    cudaTextureDesc td{};td.addressMode[0]=td.addressMode[1]=cudaAddressModeWrap;td.addressMode[2]=cudaAddressModeClamp;
+    td.filterMode=cudaFilterModeLinear;td.readMode=cudaReadModeNormalizedFloat;td.normalizedCoords=1;
+    check(cudaCreateTextureObject(&texture,&rd,&td,nullptr),"cloud tower sampler");
+}
+#endif
+// The extreme clouds for this picture. False while they are still growing: until
+// then the other clouds stay.
+static bool extremeFor(State& s,const SeaFrame& r,Air& a){
+    Extreme& e=s.extreme;
+    const dim3 b(8,8,1);
+    if(!e.grown){
+        if(!e.growing.valid())e.growing=std::async(std::launch::async,growTowers,TowerSeed,SunsetWay);
+        if(!r.reset&&e.growing.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return false;
+        e.field=e.growing.get();e.grown=true;
+        TowerField& f=e.field;
+        alloc(s.fixed,e.busy,f.busy.size(),"cloud towers");check(cudaMemcpy(e.busy,f.busy.data(),f.busy.size(),cudaMemcpyHostToDevice),"cloud towers");
+        alloc(s.fixed,e.clear,f.clear.size(),"clean air");check(cudaMemcpy(e.clear,f.clear.data(),f.clear.size()*sizeof(float4),cudaMemcpyHostToDevice),"clean air");
+        alloc(s.fixed,e.many,f.many.size(),"clean air");check(cudaMemcpy(e.many,f.many.data(),f.many.size()*sizeof(float4),cudaMemcpyHostToDevice),"clean air");
+        alloc(s.fixed,e.billow,size_t(ShapeN)*ShapeN*ShapeN,"billows");growBillow<<<dim3(ShapeN/8,ShapeN/8,ShapeN),b>>>(e.billow);
+        alloc(s.fixed,e.shade,size_t(SunN)*SunN*SunH,"cloud shadows");
+        alloc(s.fixed,e.dome,size_t(DomeW)*DomeH,"tall sky map");alloc(s.fixed,e.shown,size_t(DomeW)*DomeH,"tall sky map");alloc(s.fixed,e.bolt,size_t(BoltW)*BoltH,"lightning");
+#ifdef SEA_CPU
+        e.body=f.body.data();e.shades=e.shade;e.billows=e.billow;
+#else
+        towerTexture<unsigned char>(e.bodyArray,e.body,f.body.data(),TowerN,TowerH,true);
+        noiseTexture(e.billowArray,e.billows,e.billow,ShapeN);
+        s.fixed+=f.body.size()+size_t(ShapeN)*ShapeN*ShapeN+size_t(SunN)*SunN*SunH*sizeof(ushort2);
+        f.body.clear();f.body.shrink_to_fit();
+#endif
+    }
+    // Light of the hour. Only the shadows take time, so they follow over a few pictures.
+    const float moon=r.look.moon?1.f:0.f,moonNow=r.hour>1.45f?s.moon:0.f;
+    if(e.litHour!=r.hour||e.litMoon!=moonNow){
+        const bool jump=r.reset&&std::fabs(e.litHour-r.hour)>.05f;
+        e.light=towerLight(e.field,r.hour,r.hour>1.45f?s.moon:moon);e.litHour=r.hour;e.litMoon=moonNow;
+        if(jump)e.ready=false;
+    }
+    Tall w{};
+    w.body=e.body;w.shade=e.shades;w.billow=e.billows;w.busy=e.busy;w.clear=e.clear;w.many=e.many;
+    w.light=e.light.way;w.scale=e.light.scale;for(int i=0;i<6;i++)w.level[i]=e.light.level[i];w.disc=e.light.disc;
+    // You drift to and fro among them, a few metres a second, so they never get here.
+    const float go=r.time*r.look.hurry;w.x=TowerWide*.5f+2500.f*std::sin(go*.002f);w.z=TowerWide*.5f+2500.f*std::sin(go*.0013f+1.f)-2500.f*std::sin(1.f);w.boil=5.f*go;
+    const float full=std::fmin(1.f,std::fmax(0.f,(r.storm-.35f)*(1.f/.80f)));
+    w.deck=std::fmin(1.f,full+.6f*std::fmin(1.f,s.rain));
+    // Eyes get used to the dark below a closed ceiling.
+    const float wide=1.f+.8f*w.deck;w.scale=towers::mul(w.scale,wide);
+    // Shadows.
+    const float3 l=e.light.way,k=e.shadeWay;
+    const bool turned=l.x*k.x+l.y*k.y+l.z*k.z<.9999995f;
+    const bool now=!e.ready&&r.reset;
+    constexpr int Parts=16;
+    auto shadow=[&](int part){shadeTowers<<<(SunN*SunN/Parts+63)/64,64>>>(w,e.shade,part,Parts);};
+    auto hand=[&]{
+#ifndef SEA_CPU
+        towerTexture<ushort2>(e.shadeArray,e.shades,e.shade,SunN,SunH,false);w.shade=e.shades;
+#endif
+    };
+    if(now){for(int i=0;i<Parts;i++)shadow(i);hand();e.shadeWay=l;e.shading=0;}
+    else{
+        if(!e.shading&&turned){e.shading=Parts;e.shadeWay=l;}
+        if(e.shading){Tall v=w;v.light=e.shadeWay;const int part=--e.shading;shadeTowers<<<(SunN*SunN/Parts+63)/64,64>>>(v,e.shade,part,Parts);if(!e.shading)hand();}
+    }
+    // The map of the sky.
+    a.key=make_float3(0.f,0.f,0.f);a.low=towers::mul(e.light.low,wide*(1.f-.45f*w.deck));a.high=towers::mul(e.light.high,wide*(1.f-.45f*w.deck));a.part=0.f;a.keyDir=r.hour>1.45f?MoonWay:e.light.way;
+    if(now){
+        for(int i=0;i<8;i++)paintTall<<<dim3((DomeW+7)/8,(DomeH/8+7)/8),b>>>(w,a,e.dome,i,8,0.f,r.index+i);
+        e.ready=true;e.painting=0;
+    }else if(e.ready||(!e.shading&&w.shade)){
+        // Unseen until all of it is there.
+        if(!e.ready&&!e.painting)e.painting=16;
+        const bool still=!turned&&!e.shading;
+        paintTall<<<dim3((DomeW/4+7)/8,(DomeH/4+7)/8),b>>>(w,a,e.dome,int(r.index&15u),16,!e.ready?0.f:still&&r.look.hurry<2.f?.85f:.5f,r.index);
+        if(!e.ready&&!--e.painting)e.ready=true;
+    }
+    if(!e.ready)return false;
+    a.dome=e.dome;
+    // Lightning.
+    e.glow=0.f;
+    const float wild=r.storm+.10f*std::fmin(1.f,s.rain);
+    if(wild>.35f&&r.hour>.3f&&!e.field.hearts.empty()){
+        constexpr int Pieces=12;
+        const double t=r.time;
+        if(e.strike>=0&&(t<e.strike-60||t>e.strike+30))e.strike=-1;      // the clock jumped
+        if(e.strike<0){
+            // The next one: where, when, and how many strokes.
+            auto any=[&]{return e.field.hearts[std::min(int(e.roll()*e.field.hearts.size()),int(e.field.hearts.size())-1)];};
+            auto h=any();for(int i=0;i<3&&std::cos(h.turn-SunsetWay)<.3f;i++)h=any();      // mostly near the lighthouse
+            e.at=make_float3(h.at.x+(e.roll()-.5f)*2400.f,h.at.y+(e.roll()-.35f)*2200.f,h.at.z+(e.roll()-.5f)*2400.f);
+            const float way=std::atan2(e.at.z-w.z,e.at.x-w.x);
+            e.first=int(((way<0.f?way+6.2831853f:way)/6.2831853f)*DomeW)-BoltW/2;if(e.first<0)e.first+=DomeW;
+            const float mean=std::fmax(2.6f,15.f-10.5f*wild);
+            e.strike=t+.7+mean*(.25+1.5*e.roll()*e.roll()+.35*e.roll());
+            e.count=2+int(e.roll()*4.5f);float at=0.f;
+            for(int i=0;i<e.count;i++){e.strokes[i]=at;e.force[i]=(i?.35f+.75f*e.roll():.55f+.45f*e.roll());at+=.045f+.17f*e.roll()*e.roll()+(e.roll()<.2f?.22f:0.f);}
+            e.bolting=Pieces;
+        }
+        w.flash=e.at;
+        auto piece=[&](int i){paintBolt<<<(BoltW*BoltH/Pieces+255)/256,256>>>(w,a,e.bolt,e.first,i,Pieces,r.index);};
+        if(e.bolting){if(r.reset)while(e.bolting)piece(--e.bolting);else piece(--e.bolting);}
+        else if(t>=e.strike){
+            const float q=float(t-e.strike);
+            for(int i=0;i<e.count;i++)if(q>=e.strokes[i]){const float u=q-e.strokes[i];e.glow+=e.force[i]*(.80f*std::exp(-u/.045f)+.20f*std::exp(-u/.16f));}
+            if(q>e.strokes[e.count-1]+.9f)e.strike=-1;
+        }
+        if(e.glow>.004f){
+            const float g=e.glow*(r.hour<1.f?6.f+6.f*r.hour:12.f+4.f*(r.hour-1.f));
+            addBolt<<<(DomeW*DomeH+255)/256,256>>>(e.dome,e.bolt,e.shown,e.first,make_float3(.74f*g/a.level.x,.90f*g/a.level.y,1.22f*g/a.level.z));
+            a.dome=e.shown;
+        }
+    }
+    return true;
+}
 // Wind and time of the rain.
 static Fall fallFor(State& s,const SeaFrame& r){
     Fall f{};
@@ -1124,6 +1255,7 @@ static Air airFor(State& s,const SeaFrame& r){
     const float soak=std::fmin(1.f,s.rain);
     s.wet=r.reset?soak:soak>s.wet?std::fmin(soak,s.wet+r.delta*.25f):std::fmax(soak,s.wet-r.delta*.05f);
     if(!r.look.clouds&&s.mist<=0.f&&s.rain<=0.f){s.painted=false;return Air{};}
+    if(r.look.clouds!=2){s.extreme.shows=s.extreme.ready=false;s.extreme.painting=0;}
     const dim3 b(8,8,1);
     if(!s.shape){
         alloc(s.fixed,s.shape,size_t(ShapeN)*ShapeN*ShapeN,"cloud noise");alloc(s.fixed,s.detail,size_t(DetailN)*DetailN*DetailN,"cloud noise");
@@ -1134,17 +1266,23 @@ static Air airFor(State& s,const SeaFrame& r){
         noiseTexture(s.shapeArray,s.shapes,s.shape,ShapeN);noiseTexture(s.detailArray,s.details,s.detail,DetailN);
 #endif
     }
-    Air a=weather(r.hour,r.storm,r.time,s.moon);
-    a.shape=s.shapes;a.detail=s.details;a.mist=s.mist;a.clouds=r.look.clouds;
+    Air a=weather(r.hour,r.storm,r.time*r.look.hurry,s.moon);
+    a.shape=s.shapes;a.detail=s.details;a.mist=s.mist;a.clouds=r.look.clouds>0;
     a.rain=s.rain;a.veil=s.mist>0.f||s.rain>0.f;a.cover+=.07f*s.rain;if(a.part>0.f)a.part+=.09f*s.rain;a.lean=s.lean;a.gale=s.gale;a.sweep=make_float3(float(s.blownX),0.f,float(s.blownZ));
     if(!a.clouds){s.painted=false;return a;}
-    if(!s.dome){alloc(s.fixed,s.dome,size_t(DomeW)*DomeH,"sky map");alloc(s.fixed,s.soft,SoftW*SoftH+1+SoftW,"blurred sky map");}
-    a.dome=s.dome;a.soft=s.soft;
-    if(!s.painted)paintDome<<<dim3((DomeW+7)/8,(DomeH+7)/8),b>>>(a,s.dome,0,1,0.f,r.index);
-    else paintDome<<<dim3((DomeW/4+7)/8,(DomeH/4+7)/8),b>>>(a,s.dome,int(r.index&15u),16,.5f,r.index);
-    s.painted=true;
-    softenDome<<<dim3(SoftW/8,(SoftH+7)/8),b>>>(s.dome,s.soft);
-    sumDome<<<1,SoftW+1>>>(a,s.dome,s.soft);
+    if(!s.soft)alloc(s.fixed,s.soft,SoftW*SoftH+1+SoftW,"blurred sky map");
+    a.soft=s.soft;
+    s.extreme.shows=r.look.clouds==2&&extremeFor(s,r,a);
+    if(s.extreme.shows)s.painted=false;
+    else{
+        if(!s.dome)alloc(s.fixed,s.dome,size_t(DomeW)*DomeH,"sky map");
+        a.dome=s.dome;
+        if(!s.painted)paintDome<<<dim3((DomeW+7)/8,(DomeH+7)/8),b>>>(a,s.dome,0,1,0.f,r.index);
+        else paintDome<<<dim3((DomeW/4+7)/8,(DomeH/4+7)/8),b>>>(a,s.dome,int(r.index&15u),16,.5f,r.index);
+        s.painted=true;
+    }
+    softenDome<<<dim3(SoftW/8,(SoftH+7)/8),b>>>(a.dome,s.soft);
+    sumDome<<<1,SoftW+1>>>(a,a.dome,s.soft);
     return a;
 }
 static Mood moodAt(float hour){
@@ -1214,6 +1352,11 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
         c.moon=make_float3(.62f*up,.76f*up,1.f*up);c.moonWide=s->moonSize;c.moonFull=(.78f-.06f*big)*std::fmin(1.f,1.25f*up);
         if(!c.air.clouds){c.m.cloudy*=1.f-.85f*up;c.m.top=make_float3(c.m.top.x*(1.f-.25f*up),c.m.top.y*(1.f-.10f*up),c.m.top.z*(1.f+.15f*up));}
     }
+    // By day the extreme clouds let the real sun through. Around dusk it has set and the moon is not up yet.
+    // Air that lets you see clouds 40 km away hides less of what is close.
+    if(s->extreme.shows)c.m.fog=std::fmax(c.m.fog,1750.f);
+    if(s->extreme.shows&&r.hour<=1.45f){c.moon=s->extreme.light.beam;c.moonDir=s->extreme.light.way;c.sunny=true;c.moonWide=.00465f;c.moonFull=0.f;}
+    else if(s->extreme.shows){const float up=std::fmin(1.f,(r.hour-1.45f)/.35f);c.moon=towers::mul(c.moon,up*up);c.moonFull*=up;}
     stages.mark("draw  clouds");
     // The lighthouse keeps its distance, like a real one you have yet to reach.
     c.lampAt=c.eye+make_float3(-262.f*.96f,0.f,-262.f*.28f);c.lampAt.y=SeaDepth+76.f;
