@@ -33,7 +33,7 @@ struct Tall {
     float3 level[6];                                 // light of the open sky at three heights, from above and from below
     float disc;                                      // 1: the sun itself shows
     float x,z,boil;                                  // where you are in the field, how far the billows have risen
-    float deck;                                      // low storm clouds, 0 to 1
+    float deck,open;                                 // low storm clouds, 0 to 1, and the way they leave open
     float3 flash;                                    // lightning, in the field
 };
 DEV float brinkAt(float h){const float q=EarthR/(EarthR+h);return -sqrtf(fmaxf(0.f,1.f-q*q));}
@@ -81,7 +81,7 @@ constexpr float DeckLow=640.f,DeckHigh=1500.f,DeckThick=.034f;
 DEV float deckAt(const Tall& w,const Air& s,float x,float z,float y,int fine){
     if(w.deck<=0.f||y<=DeckLow||y>=DeckHigh)return 0.f;
     // Its middle lies behind you.
-    const float cx=x+cosf(SunsetWay)*9000.f,cz=z+sinf(SunsetWay)*9000.f,r=sqrtf(cx*cx+cz*cz);
+    const float cx=x+cosf(w.open)*9000.f,cz=z+sinf(w.open)*9000.f,r=sqrtf(cx*cx+cz*cz);
     const float gone=ramp(8500.f+3000.f*w.deck,16500.f+3500.f*w.deck,r);
     if(gone>=1.f)return 0.f;
     const float h=(y-DeckLow)/(DeckHigh-DeckLow);

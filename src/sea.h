@@ -10,8 +10,11 @@
 #define SEA_TILE 160.f
 #endif
 constexpr float SeaL=SEA_TILE,SeaH=36.f,SeaDepth=12.f;
+constexpr float IslandHigh=19.6f;                         // the lawn of the island above calm water
 // The fine zone around the boat. It must divide the tile evenly.
 constexpr float ZoneL=32.f,ZoneH=32.f;
+// The patch of real surf around the island. It stands still in the axes of the island.
+constexpr float PatchL=208.f,PatchH=32.f,PatchFloor=4.f;
 constexpr int SeaWaves=16;
 // The solver keeps the Dam Break units (gravity 375). One wall second advances
 // TimeScale solver seconds, which makes a unit look like 25 cm.
@@ -46,6 +49,18 @@ __device__ inline float floorAt(const SeaFloor& f,float x,float z){
 constexpr float FloorSteep=1.5f;                          // the lower rim is thinner than the sides
 // The water surface as the renderer last built it.
 struct SeaVolume {const ushort2* data=nullptr;int vr=0,nx=0,ny=0,nz=0;float peak=0;SeaFloor floor{};};
+// Distance to the rock on a regular grid, below zero inside, and where the patch lies.
+struct RockField {const float* d=nullptr;int n=0,ny=0;float inv=2.f;};
+struct Patch {float3 o{},ax{1,0,0},az{0,0,1};float x=0,z=0;float3 drift{};};   // island, its axes, middle of the patch in them, how fast it slides over the sea
+#if defined(__CUDACC__) || defined(SEA_CPU)
+__device__ inline float rockAt(const RockField& r,float x,float y,float z){
+    x=fminf(fmaxf(x*r.inv-.5f,0.f),r.n-1.001f);y=fminf(fmaxf(y*r.inv-.5f,0.f),r.ny-1.001f);z=fminf(fmaxf(z*r.inv-.5f,0.f),r.n-1.001f);
+    const int i=int(x),j=int(y),k=int(z);x-=i;y-=j;z-=k;
+    const float* q=r.d+i+size_t(r.n)*(k+size_t(r.n)*j);const size_t l=size_t(r.n)*r.n;
+    auto flat=[&](const float* a){return (a[0]*(1.f-x)+a[1]*x)*(1.f-z)+(a[r.n]*(1.f-x)+a[r.n+1]*x)*z;};
+    return flat(q)*(1.f-y)+flat(q+l)*y;
+}
+#endif
 struct Sea {
     int R=0,count=0,cap=0,frame=0;
     float4 *pos=nullptr,*vel=nullptr,*foamPos=nullptr,*foamVel=nullptr;
@@ -66,6 +81,8 @@ struct Sea {
     float top=0;                 // set before a step: highest drawn water, 0 unknown
     float keel=1e9f;             // fine zone only: the floor stays below this near the boat
     SeaFloor floor{};            // fine zone only: as the last step used it
+    RockField rock{};            // patch at the island only
+    Patch patch{};
     void* impl=nullptr;
 };
 struct SeaHealth { unsigned invalid=0,outside=0,spray=0,spare=0; double px=0,py=0,pz=0,y=0,e=0; float peak=0; };
@@ -77,6 +94,10 @@ void seaStep(Sea& s,float wallSeconds,const Sea* zone=nullptr);
 void seaBlades(Sea& s,const OarBlade* two);
 void zoneCreate(Sea& s,int R);
 void zoneStep(Sea& s,const Sea& sea,const SeaVolume& surface,float3 centre,float wallSeconds);
+// The patch of real surf at the island. rock: PatchL wide, PatchH high, see rock.h.
+struct RockGrid;
+void patchCreate(Sea& s,int R,const RockGrid& rock);
+void patchStep(Sea& s,const Sea& sea,const SeaVolume& surface,const Patch& where,float wallSeconds);
 // Places the hull for the next step. distance is only read the first time.
 void seaHull(Sea& s,const Hull& h,const float* distance);
 void seaStorm(Sea& s,float storm);   // new target, the sea takes a while to follow

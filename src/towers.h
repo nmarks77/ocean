@@ -14,11 +14,13 @@ constexpr float TowerWide=96000.f,TowerTall=12800.f,TowerBand=320.f,TowerBase=85
 constexpr float EarthRound=6371000.f,AirTop=100000.f;
 constexpr unsigned TowerSeed=7;
 constexpr float SunsetWay=2.98f;                   // where the sun goes down, close to the lighthouse
+constexpr float SideWay=1.58f;                     // the other place for it: to the left, so that it lights the front of the island
 struct TowerField {
     std::vector<unsigned char> body,busy;            // how deep inside a cloud, and where there is anything at all
     std::vector<float4> clear,many;                  // sunlight left after the air, and light scattered often
     struct Heart {float3 at;float away,turn;};
     std::vector<Heart> hearts;                       // where lightning can live
+    float side=SideWay;                              // the clearest gap between the towers near there
 };
 namespace towers {
 struct Ball {float x,y,z,r;};
@@ -148,6 +150,17 @@ static TowerField growTowers(unsigned seed,float way){
         if(m>most[s]){most[s]=m;f.hearts[s]={make_float3((i+.5f)*dx,(j+.5f)*dy,(k+.5f)*dx),d,t-3.14159265f};}
     }
     for(int s=S-1;s>=0;s--)if(most[s]<9*255*.45f)f.hearts.erase(f.hearts.begin()+s);
+    // A low sun needs a gap in the clouds. Looks from everywhere you drift to.
+    float best=1e30f;
+    for(int k=-14;k<=14;k++){
+        const float way=SideWay+k*.02f;float c=.004f*k*k;
+        for(int p=0;p<5;p++)for(int e=0;e<5;e++)for(int q=-1;q<=1;q++){
+            const float x=TowerWide*.5f+(p==1?2500.f:p==2?-2500.f:0.f),z=TowerWide*.5f+(p==3?2500.f:p==4?-2500.f:0.f),t=(3.f+1.4f*e)*3.14159265f/180,a=way+q*.022f;
+            float in=0;for(float d=18000;d<47000;d+=250){const int j=int((d*std::tan(t)+d*d/(2*EarthRound))/dy);if(j<TowerH)in+=f.body[around(int((x+d*std::cos(a))/dx),N)+size_t(N)*around(int((z+d*std::sin(a))/dx),N)+layer*j]*(1/255.f);}
+            c+=std::fmin(1.f,in*.25f)/15;
+        }
+        if(c<best){best=c;f.side=way;}
+    }
     tables(f);
     return f;
 }
@@ -186,14 +199,18 @@ inline float3 around(const TowerField& f,float h,bool below,float3 l,int n){
 }
 // By day the sun stands behind the towers. It goes down there at dusk, and at night
 // the moon takes over, or some faint light from behind you if there is none.
-static TowerLight towerLight(const TowerField& f,float hour,float moon){
+static TowerLight towerLight(const TowerField& f,float hour,float moon,float swing){
     using namespace towers;
     auto mix=[](float a,float b,float t){t=std::fmin(1.f,std::fmax(0.f,t));return a+(b-a)*t;};
     TowerLight o{};
     const bool night=hour>1.45f;
     float turn=SunsetWay,up;
-    if(!night){up=hour<1.f?mix(14.f,-1.2f,hour):mix(-1.2f,-7.f,(hour-1)/.45f);turn-=mix(.62f,0,hour);}
-    else if(moon>.5f){turn=std::atan2(.1279f,-.9716f);up=11.5f;}
+    if(!night){
+        up=hour<1.f?mix(14.f,-1.2f,hour):mix(-1.2f,-7.f,(hour-1)/.45f);turn-=mix(.62f,0,hour);
+        // At the side it is still up at dusk and shines across the rock.
+        if(swing>0.f){up=mix(up,hour<1.f?mix(17.f,5.2f,hour):mix(5.2f,-7.f,(hour-1)/.45f),swing);turn+=(f.side-turn)*swing;}
+    }
+    else if(moon>.5f){turn=std::atan2(.1279f,-.9716f)+(f.side-SunsetWay)*swing;up=11.5f;}
     else{turn=SunsetWay+2.3f;up=24.f;}
     up*=3.14159265f/180;o.way=make_float3(std::cos(up)*std::cos(turn),std::sin(up),std::cos(up)*std::sin(turn));o.disc=night?0.f:1.f;
     // Brightness falls by a factor from one hour to the next, like everywhere in the game.

@@ -1,5 +1,5 @@
 // The fast renderer's water: one reflection, one refraction.
-template<class S> DEV float3 shadeWater(const Field& f,const Shot& s,const S& c,float3 p,float3 d,float t,unsigned seed){
+template<class S,class Waters> DEV float3 shadeWater(const Waters& f,const Shot& s,const S& c,float3 p,float3 d,float t,unsigned seed){
     Skin k=skinAt<true>(f,s,p,d,t);
     float3 n=facingNormal(k.n,d,.070f+.10f*fabsf(d.y));
     float facing=fminf(-.02f,dot3(n,d)),sigma=sqrtf(.5f*(k.varX+k.varZ));

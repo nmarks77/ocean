@@ -1,6 +1,7 @@
 // Ocean: staggered FLIP/PIC water on a tile that wraps in X and Z. Built from
 // the Dam Break solver. All passes run in order on stream zero.
 #include "sea.h"
+#include "rock.h"
 #include "timing.h"
 #include <cuda_fp16.h>
 #include <cmath>
@@ -39,8 +40,9 @@ struct Grid {
     float L,H;                          // repeat length and height
     Link link;                          // the other water: fine zone <-> open sea
     OarBlade blade[2];
-    int fine;                           // 1 in the fine zone around the boat
+    int fine;                           // 1 in the fine zone around the boat, 2 in the patch at the island
     int rows;                           // rows of cells that can hold water, from the bottom
+    RockField rock;const float* room;Patch patch;   // the patch only
 };
 struct State {
     Grid g{};
@@ -58,12 +60,13 @@ struct State {
     float2* cutEq=nullptr;
     float *cutForce=nullptr,*sdf=nullptr,*blade=nullptr;
     u32 *spare=nullptr,*seed=nullptr;
+    float *stone=nullptr,*room=nullptr,*swell=nullptr;
     int cutN=0,sorted=-1;
     bool slim=false;                    // velocities are stored as half floats, in the same buffers
     ushort4* v4()const{return reinterpret_cast<ushort4*>(v);}
     ushort4* next4()const{return reinterpret_cast<ushort4*>(nextV);}
     ~State()noexcept{
-        void* all[]={p,v,nextP,nextV,foamP,foamV,ranges,bins,tileOffset,births,sum,base,coeff,pressure,coarse,cut,cutEq,cutForce,sdf,blade,spare,seed};
+        void* all[]={p,v,nextP,nextV,foamP,foamV,ranges,bins,tileOffset,births,sum,base,coeff,pressure,coarse,cut,cutEq,cutForce,sdf,blade,spare,seed,stone,room,swell};
         for(void* a:all)if(a)cudaFree(a);
     }
 };
@@ -153,8 +156,24 @@ __global__ void reserveTiles(int n,u32* counts,int2* ranges){
     int batches=(count+NT-1)/NT,base=atomicAdd(counts+n+1,u32(batches));
     for(int k=0;k<batches;k++)ranges[base+k]=make_int2(start+k*NT,start+min(count,(k+1)*NT));
 }
+// The patch at the island gets programs of its own, so the open sea does not have to ask
+// eight million times a step whether there is rock.
+struct RockyGrid:Grid{RockyGrid(const Grid& g):Grid(g){}};
+template<class G> constexpr bool Rocky=false;
+template<> constexpr bool Rocky<RockyGrid> =true;
 // Keep markers out of the hull. Returns true if one was pushed.
-DEV bool keepOut(const Grid& g,float4& p,float4& v,float margin,float bounce){
+template<class G> DEV bool keepOut(const G& g,float4& p,float4& v,float margin,float bounce){
+    if constexpr(Rocky<G>){
+        const float d=rockAt(g.rock,p.x,p.y,p.z);
+        if(d>=margin)return false;
+        const float e=.5f;
+        float3 n=make_float3(rockAt(g.rock,p.x+e,p.y,p.z)-rockAt(g.rock,p.x-e,p.y,p.z),rockAt(g.rock,p.x,p.y+e,p.z)-rockAt(g.rock,p.x,p.y-e,p.z),rockAt(g.rock,p.x,p.y,p.z+e)-rockAt(g.rock,p.x,p.y,p.z-e));
+        const float l=rsqrtf(n.x*n.x+n.y*n.y+n.z*n.z+1e-8f),push=fminf(margin-d,1.5f);n.x*=l;n.y*=l;n.z*=l;
+        p=make_float4(p.x+n.x*push,p.y+n.y*push,p.z+n.z*push,p.w);
+        float in=v.x*n.x+v.y*n.y+v.z*n.z;
+        if(in<0.f){in*=1.f+bounce;v.x-=in*n.x;v.y-=in*n.y;v.z-=in*n.z;}
+        return true;
+    }
     const Hull& h=g.hull;
     if(!h.on)return false;
     float3 r=make_float3(nearest(p.x-h.c.x,g.L),p.y-h.c.y,nearest(p.z-h.c.z,g.L));
@@ -168,7 +187,7 @@ DEV bool keepOut(const Grid& g,float4& p,float4& v,float margin,float bounce){
     if(in<0.f){in*=1.f+bounce;v.x-=in*n.x;v.y-=in*n.y;v.z-=in*n.z;}
     return true;
 }
-DEV void moveMarker(const Grid& g,float4& p,float4& v){
+template<class G> DEV void moveMarker(const G& g,float4& p,float4& v){
     if(p.y<1.2f*g.unit){v.x*=g.floorDrag;v.z*=g.floorDrag;}
     // Move with the divergence-free velocity first. Adding gravity before the
     // move makes every marker sink a little and over-packs the floor layer.
@@ -183,8 +202,8 @@ DEV void insertBin(const Grid& g,u32* bins,float4 p,float3 j,int out){
     int z=turn(int(floorf(p.z*g.scale+j.z)),g.fz);
     atomicMax(bins+x+g.fx*(y+g.fy*z),u32(out+1));
 }
-template<bool sort,class V>
-__global__ void advance(Grid g,const float4* p0,const V* v0,float4* dstP,V* dstV,u32* bins,u32* offsets,float3 jitter){
+template<bool sort,class V,class G>
+__global__ void advance(G g,const float4* p0,const V* v0,float4* dstP,V* dstV,u32* bins,u32* offsets,float3 jitter){
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=g.n)return;
     float4 p=p0[i],v=load(v0,i);
@@ -207,8 +226,8 @@ template<int axis> DEV void scatter(float* sum,int cells,int row,int plane,float
 }
 // Particle to grid. Fused steps also integrate, separate steps push close
 // markers apart first. Halo cells collect whatever crosses the seam.
-template<bool fused,class V>
-__global__ void transfer(Grid g,const float4* __restrict__ p0,const V* __restrict__ v0,float4* __restrict__ nextP,
+template<bool fused,class V,class G>
+__global__ void transfer(G g,const float4* __restrict__ p0,const V* __restrict__ v0,float4* __restrict__ nextP,
                          V* __restrict__ nextV,const u32* __restrict__ bins,float* sum,float3 jitter,
                          const int2* ranges,const u32* batchCount){
     if(ranges&&u32(blockIdx.x)>=*batchCount)return;
@@ -387,6 +406,7 @@ __global__ void windWaves(Grid g,SeaState s,const float4* base,float2* pair,floa
     pair[i+2*g.cells].y+=k*(u.z-pair[i+2*g.cells].x-pair[i+2*g.cells].y);
 }
 #include "zone.cuh"
+#include "rock.cuh"
 DEV float2 gather(const Grid& g,const float2* pair,float x,float y,float z){
     int ix=int(x),iy=int(y),iz=int(z);
     float fx=x-ix,fy=y-iy,fz=z-iz;
@@ -401,7 +421,8 @@ DEV float2 gather(const Grid& g,const float2* pair,float x,float y,float z){
     return v;
 }
 DEV float avgVelocity(float2 a,float2 b){return .5f*(a.x+a.y+b.x+b.y);}
-__global__ void moveSpray(Grid g,float4* foamP,float4* foamV,const float2* pair,const float4* base,float wind){
+template<class G>
+__global__ void moveSpray(G g,float4* foamP,float4* foamV,const float2* pair,const float4* base,float wind){
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=g.cap)return;
     float4 v=foamV[i];
@@ -423,7 +444,7 @@ __global__ void moveSpray(Grid g,float4* foamP,float4* foamV,const float2* pair,
         v.x=wind+(v.x-wind)*g.airDrag;v.z*=g.airDrag;v.w-=g.dt*.73f;
     }
     p.x+=v.x*g.dt;p.y+=v.y*g.dt;p.z+=v.z*g.dt;
-    if(g.fine&&zoneEdge(g,p)<.6f){foamV[i].w=0.f;return;}
+    if(g.fine&&(g.fine==2?patchEdge(g,p.x,p.z):zoneEdge(g,p))<.6f){foamV[i].w=0.f;return;}
     keepOut(g,p,v,.05f,.25f);
     if(p.y<g.low||p.y>g.H-g.low)v.y*=-.24f;
     foamP[i]=inside(g,p);foamV[i]=v;
@@ -465,7 +486,7 @@ __global__ void updateWater(Grid g,float4* pos,V* vel,const float2* __restrict__
     float speed=v.x*v.x+v.y*v.y+v.z*v.z;
     float air=p.w*g.foamFade;
     float churn=0.f;
-    if(g.fine&&rho>.6f){
+    if(g.fine==1&&rho>.6f){
         // Water torn along the planks or stirred by a blade fills with bubbles.
         const Hull& h=g.hull;
         float3 a=make_float3(nearest(p.x-h.c.x,g.L),p.y-h.c.y,nearest(p.z-h.c.z,g.L));
@@ -661,7 +682,7 @@ static void advanceWater(Sea& f,float wall){
     const bool sort=step%24==1,separate=step%3==1;
     // Rows above the waves hold no pressure, so the solver can leave them out.
     g.rows=f.tuned&&f.top>0.f?std::min(g.ny,((int(std::ceil((f.top+3.f)*g.cell))+4)/4)*4):g.ny;
-    auto mark=[&](const char* sea,const char* fine){stages.mark(g.fine?fine:sea);};
+    auto mark=[&](const char* sea,const char* fine){stages.mark(g.fine==2?"surf  water":g.fine?fine:sea);};
     stages.start();
     check(cudaMemsetAsync(s->sum,0,size_t(7)*sizeof(float)*g.cells),"clear sums");
     if(separate)check(cudaMemsetAsync(s->bins,0,sizeof(u32)*size_t(g.fx)*g.fy*g.fz),"clear bins");
@@ -669,21 +690,25 @@ static void advanceWater(Sea& f,float wall){
         check(cudaMemsetAsync(s->tileOffset,0,sizeof(u32)*(g.tiles+2)),"clear tiles");
         histogram<<<blocks(g.n),NT>>>(g,s->p,s->tileOffset);
         reserveTiles<<<blocks(g.tiles),NT>>>(g.tiles,s->tileOffset,s->ranges);
-        if(s->slim)advance<true><<<blocks(g.n),NT>>>(g,s->p,s->v4(),s->nextP,s->next4(),s->bins,s->tileOffset,jitter);
+        if(g.room)advance<true><<<blocks(g.n),NT>>>(RockyGrid(g),s->p,s->v4(),s->nextP,s->next4(),s->bins,s->tileOffset,jitter);
+        else if(s->slim)advance<true><<<blocks(g.n),NT>>>(g,s->p,s->v4(),s->nextP,s->next4(),s->bins,s->tileOffset,jitter);
         else advance<true><<<blocks(g.n),NT>>>(g,s->p,s->v,s->nextP,s->nextV,s->bins,s->tileOffset,jitter);
         std::swap(s->p,s->nextP);std::swap(s->v,s->nextV);s->rangesReady=true;
     }else if(separate){
-        if(s->slim)advance<false><<<blocks(g.n),NT>>>(g,s->p,s->v4(),s->p,s->v4(),s->bins,s->tileOffset,jitter);
+        if(g.room)advance<false><<<blocks(g.n),NT>>>(RockyGrid(g),s->p,s->v4(),s->p,s->v4(),s->bins,s->tileOffset,jitter);
+        else if(s->slim)advance<false><<<blocks(g.n),NT>>>(g,s->p,s->v4(),s->p,s->v4(),s->bins,s->tileOffset,jitter);
         else advance<false><<<blocks(g.n),NT>>>(g,s->p,s->v,s->p,s->v,s->bins,s->tileOffset,jitter);
     }
     const int batches=blocks(g.n)+(s->rangesReady?g.tiles:0);
     const int2* ranges=s->rangesReady?s->ranges:nullptr;
     const u32* batchCount=s->tileOffset+g.tiles+1;
     if(separate){
-        if(s->slim)transfer<false><<<batches,NT>>>(g,s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);
+        if(g.room)transfer<false><<<batches,NT>>>(RockyGrid(g),s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);
+        else if(s->slim)transfer<false><<<batches,NT>>>(g,s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);
         else transfer<false><<<batches,NT>>>(g,s->p,s->v,s->nextP,s->nextV,s->bins,s->sum,jitter,ranges,batchCount);
     }else{
-        if(s->slim)transfer<true><<<batches,NT>>>(g,s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);
+        if(g.room)transfer<true><<<batches,NT>>>(RockyGrid(g),s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);
+        else if(s->slim)transfer<true><<<batches,NT>>>(g,s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);
         else transfer<true><<<batches,NT>>>(g,s->p,s->v,s->nextP,s->nextV,s->bins,s->sum,jitter,ranges,batchCount);
         std::swap(s->v,s->nextV);
     }
@@ -699,6 +724,7 @@ static void advanceWater(Sea& f,float wall){
         const size_t from=size_t(g.row)*(g.rows+1),wide=size_t(g.row)*(g.ny+1-g.rows);
         check(cudaMemset2DAsync(s->base+from,size_t(g.plane)*sizeof(float4),0,wide*sizeof(float4),g.nz+2),"clear the air");
     }
+    if(g.room)rockWeights<<<blocks(g.cells),NT>>>(g,s->base);
     // Cells around the hull, snapped to the grid.
     const bool boat=g.hull.on&&s->cutN;
     HullBox box{0,0,0,s->cutN,s->cut,s->cutEq,s->cutForce};
@@ -714,7 +740,8 @@ static void advanceWater(Sea& f,float wall){
     mark("sea   grid","fine  grid");
     const dim3 full((g.nx+31)/32,(g.rows+3)/4,g.nz);
     divergence<<<full,b>>>(g,s->base,s->pressure,s->coeff);
-    if(g.fine&&g.link.on)zonePressure<<<full,b>>>(g,s->base,s->coeff,s->pressure);
+    if(g.room){rockEquations<<<full,b>>>(g,s->base,s->coeff);patchPressure<<<full,b>>>(g,s->base,s->coeff,s->pressure);}
+    if(g.fine==1&&g.link.on)zonePressure<<<full,b>>>(g,s->base,s->coeff,s->pressure);
     if(!g.fine&&g.link.on)zoneLevel<<<full,b>>>(g,s->base,s->coeff);
     if(boat)hullEquations<<<cutBlocks,NT>>>(g,box,s->base,s->coeff);
     solvePressure(g,s->base,s->coeff,s->pressure,s->coarse,boat?&box:nullptr);
@@ -723,13 +750,18 @@ static void advanceWater(Sea& f,float wall){
     project<<<dim3((g.nx+31)/32,g.rows<g.ny?g.rows/4:(g.ny+5)/4,g.nz),b>>>(g,s->base,s->pressure,pair);
     if(g.rows<g.ny)check(cudaMemset2DAsync(pair+size_t(g.row)*g.rows,size_t(g.plane)*sizeof(float2),0,size_t(g.row)*(g.ny+2-g.rows)*sizeof(float2),size_t(g.nz+2)*3),"clear the air");
     // The forcing changes slowly. Apply four steps' worth at once.
-    if(g.link.on){if(g.fine)zoneFollow<<<full,b>>>(g,s->base,pair);else zoneReturn<<<full,b>>>(g,s->base,pair);}
+    if(g.room){rockFaces<<<full,b>>>(g,pair);
+        const int area=g.row*(g.nz+2);float* high=s->swell;
+        patchLevels<<<blocks(area),NT>>>(g,s->base,high);patchEven<<<blocks(area),NT>>>(g,high,high+area);
+        patchSteer<<<full,b>>>(g,s->base,high+area,pair);}
+    else if(g.link.on){if(g.fine)zoneFollow<<<full,b>>>(g,s->base,pair);else zoneReturn<<<full,b>>>(g,s->base,pair);}
     stirWater(*s,pair);
-    if(step%4==0)windWaves<<<full,b>>>(g,f.waves,s->base,pair,1.f-std::exp(-(g.fine?5.f:1.7f)*4.f*g.dt));
+    if(step%4==0&&!g.room)windWaves<<<full,b>>>(g,f.waves,s->base,pair,1.f-std::exp(-(g.fine?5.f:1.7f)*4.f*g.dt));
     if(boat){hullPush<<<cutBlocks,NT>>>(g,box,s->pressure);hullFaces<<<cutBlocks,NT>>>(g,box,pair);}
     fillSeams<float2,3>(g,pair);
     mark("sea   forces","fine  forces");
-    moveSpray<<<blocks(g.cap),NT>>>(g,s->foamP,s->foamV,pair,s->base,26.f+26.f*f.waves.storm);
+    if(g.room)moveSpray<<<blocks(g.cap),NT>>>(RockyGrid(g),s->foamP,s->foamV,pair,s->base,26.f+26.f*f.waves.storm);
+    else moveSpray<<<blocks(g.cap),NT>>>(g,s->foamP,s->foamV,pair,s->base,26.f+26.f*f.waves.storm);
     beginSpray<<<1,1>>>(s->births,u32(g.cap));
     if(g.fine&&(g.blade[0].drip>.03f||g.blade[1].drip>.03f))dripBlades<<<1,64>>>(g,s->foamP,s->foamV,s->births);
     mark("sea   spray","fine  spray");
@@ -799,6 +831,49 @@ void zoneStep(Sea& f,const Sea& sea,const SeaVolume& vol,float3 centre,float wal
     if(int(n)!=s->sorted)s->rangesReady=false;       // batches cover the markers of the last sort only
     advanceWater(f,wall);
     if((f.frame)%24==1)s->sorted=g.n;
+    f.foamPos=s->foamP;f.foamVel=s->foamV;
+}
+void patchCreate(Sea& f,int R,const RockGrid& rock){
+    if(R<2||R>6)throw std::runtime_error("Unsupported surf size.");
+    try{
+        build(f,R,int(PatchL),int(PatchH),std::min(30000*R*R*R,2000000),(SeaDepth*1.15-PatchFloor)*.80);
+        auto* s=static_cast<State*>(f.impl);Grid& g=s->g;g.fine=2;
+        alloc(*s,s->spare,s->maxCount,"spare markers");alloc(*s,s->seed,4,"marker cursor");
+        alloc(*s,s->stone,rock.d.size(),"rock");alloc(*s,s->room,g.cells,"rock");alloc(*s,s->swell,size_t(2)*g.row*(g.nz+2),"surf rim");
+        check(cudaMemcpy(s->stone,rock.d.data(),rock.d.size()*sizeof(float),cudaMemcpyHostToDevice),"rock");
+        g.rock.d=s->stone;g.rock.n=rock.n;g.rock.ny=rock.ny;g.rock.inv=1.f/rock.step;f.rock=g.rock;
+        rockRoom<<<blocks(g.cells),NT>>>(g,s->room);g.room=s->room;
+        check(cudaMemset(s->foamV,0,sizeof(float4)*g.cap),"clear spray");check(cudaMemset(s->births,0,2*sizeof(u32)),"clear cursor");
+        check(cudaGetLastError(),"rock");
+        f.fresh=true;
+    }catch(...){seaDestroy(f);throw;}
+}
+void patchStep(Sea& f,const Sea& sea,const SeaVolume& vol,const Patch& where,float wall){
+    auto* s=static_cast<State*>(f.impl);Grid& g=s->g;
+    f.waves=sea.waves;f.patch=g.patch=where;
+    const Grid& o=static_cast<const State*>(sea.impl)->g;
+    g.link=linkTo(sea,where.o,(g.cell/o.cell)*(wall*TimeScale/fmaxf(o.dt,1e-6f)));
+    g.link.volume=vol.data;g.link.vr=vol.vr;g.link.vx=vol.nx;g.link.vy=vol.ny;g.link.vz=vol.nz;
+    if(!g.link.on||!vol.data)return;
+    const bool all=f.fresh;f.tuned=true;
+    if(all){s->slim=true;g.n=0;s->rangesReady=false;check(cudaMemsetAsync(s->pressure,0,sizeof(float)*2*g.colorSize),"clear pressure");check(cudaMemsetAsync(s->foamV,0,sizeof(float4)*g.cap),"clear spray");}
+    check(cudaMemsetAsync(s->seed,0,4*sizeof(u32)),"clear marker cursor");
+    stages.start();
+    if(g.n)patchDrain<<<blocks(g.n),NT>>>(g,s->p,s->spare,s->seed);
+    if(all)patchPour<<<blocks(g.fx*g.fy*g.fz),NT>>>(g,4,0,s->p,s->v4(),s->spare,s->seed,u32(s->maxCount));
+    else{
+        const int wide=g.R+2,tall=std::min(g.fy,int(std::ceil((vol.peak+1.f)*g.scale)));
+        for(int k=0;k<4;k++)patchPour<<<blocks(wide*g.fx*tall),NT>>>(g,k,wide,s->p,s->v4(),s->spare,s->seed,u32(s->maxCount));
+    }
+    u32 c[4];check(cudaMemcpy(c,s->seed,sizeof c,cudaMemcpyDeviceToHost),"count surf");
+    u32 n=u32(g.n)+(c[1]>c[0]?c[1]-c[0]:0u);
+    if(n>u32(s->maxCount))n=u32(s->maxCount);
+    g.n=int(n);f.count=g.n;f.fresh=false;
+    stages.mark("surf  refill the rim");
+    if(g.n<100)return;
+    if(int(n)!=s->sorted)s->rangesReady=false;
+    advanceWater(f,wall);
+    if(f.frame%24==1)s->sorted=g.n;
     f.foamPos=s->foamP;f.foamVel=s->foamV;
 }
 float seaSwell(const SeaState& s,float x,float z){

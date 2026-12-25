@@ -24,6 +24,7 @@ namespace Gdiplus {using std::min;using std::max;}   // its headers expect the o
 #include "sea.h"
 #include "boat.h"
 #include "keeper.h"
+#include "rock.h"
 #include "view.h"
 #include "timing.h"
 
@@ -36,10 +37,13 @@ static wstring wide(const std::string& s){return wstring(s.begin(),s.end());}
 struct Mood {const wchar_t* name;float storm;};
 static const Mood moods[]={{L"Calm",.18f},{L"Swell",.42f},{L"Rough",.72f},{L"Storm",.98f},{L"Monster storm",1.26f}};
 static const wchar_t* hours[]={L"Gray day",L"Dusk",L"Night"};
+static const wchar_t* surfNames[]={L"No surf",L"Surf",L"Real surf, 17 cm cells",L"Real surf, 12.5 cm cells",L"Real surf, 8.3 cm cells"};
+static const int surfMarkers[]={0,0,3,4,6};
 struct Options {
     int quality=3,mood=2,hour=0,width=1600,height=900,frames=0,warmup=60;
     bool bench=false,check=false,profile=false;
     bool tuned=false;         // the Optimization switch
+    bool behind=false;float ahead=0;
     float yaw=3.36f,pitch=-.12f,height0=4.8f;
     wstring report,shot,film;  // film: one JPEG after another in a single file, 60 a second
     SeaQuality look;
@@ -84,9 +88,9 @@ class App {
     GLuint picture=0,overlay=0;cudaGraphicsResource* link=nullptr;
     ULONG_PTR gdi=0;
     Options opt;
-    Sea sea,zone;SeaView view;SeaCamera last;SeaPose oarWas[2];
+    Sea sea,zone,patch;RockGrid rock;double landWasX=0,landWasZ=0;SeaView view;SeaCamera last;SeaPose oarWas[2];
     int w=0,h=0,picW=0,picH=0,hudW=0,hudH=0;
-    double camX=80,camZ=80;float yaw,pitch,lift,eyeY=20,storm=1.f,hour=0.f;
+    double camX=80,camZ=80;float yaw,pitch,lift,eyeY=20,storm=1.f,hour=0.f,swing=0.f;
     bool paused=false,help=true,dragging=false,full=false,fresh=true,running=true,shoot=false,stepOnce=false,dirtyHud=true;
     POINT grab{};WINDOWPLACEMENT place{sizeof(WINDOWPLACEMENT)};
     bool key[256]{};
@@ -98,11 +102,11 @@ class App {
     double landX=0,landZ=0,seenX=0,seenY=20,seenZ=0;     // lighthouse, smoothed boat position
     float range=26.f,aYaw=0,aPitch=-.16f;                 // follow distance, looking around aboard
 public:
-    App(HINSTANCE i,const Options& o):inst(i),opt(o),yaw(o.yaw),pitch(o.pitch),lift(o.height0),storm(moods[o.mood].storm),hour(float(o.hour)),range(o.range){}
+    App(HINSTANCE i,const Options& o):inst(i),opt(o),yaw(o.yaw),pitch(o.pitch),lift(o.height0),storm(moods[o.mood].storm),hour(float(o.hour)),swing(float(o.look.sun)),range(o.range){}
     ~App(){
         if(gl){wglMakeCurrent(dc,gl);}
         if(link)cudaGraphicsUnregisterResource(link);
-        modelsDestroy(models);viewDestroy(view);seaDestroy(zone);seaDestroy(sea);
+        modelsDestroy(models);viewDestroy(view);seaDestroy(patch);seaDestroy(zone);seaDestroy(sea);
         if(gl){if(picture)glDeleteTextures(1,&picture);if(overlay)glDeleteTextures(1,&overlay);wglMakeCurrent(nullptr,nullptr);wglDeleteContext(gl);}
         if(hwnd){ReleaseDC(hwnd,dc);DestroyWindow(hwnd);}
         if(gdi)Gdiplus::GdiplusShutdown(gdi);
@@ -140,7 +144,7 @@ public:
     void quality(int q){
         static const wchar_t* names[]={L"",L"Low",L"Medium",L"High",L"Ultra"};
         q=q>4?2:q;const int before=sea.R;
-        cudaDeviceSynchronize();seaDestroy(zone);seaDestroy(sea);viewDestroy(view);
+        cudaDeviceSynchronize();seaDestroy(patch);seaDestroy(zone);seaDestroy(sea);viewDestroy(view);
         try{seaCreate(sea,q,storm);viewCreate(view,q);}
         catch(const std::exception&){
             if(!before)throw;
@@ -160,7 +164,28 @@ public:
     // water reaches down to the seabed in one mode and not in the other.
     void optimize(bool on){opt.tuned=on;zone.fresh=true;}
     wstring fineName()const{return zone.impl?wstring(L"Fine water  ")+(opt.fine==6?L"8.3":opt.fine==8?L"6.3":L"5")+L" cm cells":wstring(L"Fine water off");}
-    void restart(){storm=moods[opt.mood].storm;seaReset(sea,storm);zone.fresh=true;viewSurface(view,sea);fresh=true;say(L"New sea");}
+    // Real water around the island comes and goes with the setting.
+    void surfWater(){
+        const int want=models&&!rock.d.empty()?surfMarkers[opt.look.surf]:0;
+        if(patch.R==want)return;
+        cudaDeviceSynchronize();seaDestroy(patch);
+        if(!want)return;
+        try{
+            patchCreate(patch,want,rock);landWasX=landX;landWasZ=landZ;
+            size_t room=0,all=0;cudaMemGetInfo(&room,&all);
+            if(room<viewPatchBytes(want)+(size_t(400)<<20))throw std::runtime_error("Not enough video memory");
+        }
+        catch(const std::exception&){seaDestroy(patch);opt.look.surf=1;say(L"Not enough video memory for the real surf",5);}
+    }
+    void surfStep(float wall){
+        if(!patch.impl)return;
+        // The island keeps its distance, so it can slide over the sea. The water around it has to know.
+        auto moved=[&](double now,double was){double d=now-was;return float((d-SeaL*std::rint(d/SeaL))/(wall*TimeScale));};
+        Patch q;q.o=make_float3(float(landX),SeaDepth+IslandHigh,float(landZ));q.ax=land.ax;q.az=land.az;q.x=rock.x;q.z=rock.z;
+        q.drift=make_float3(moved(landX,landWasX),0.f,moved(landZ,landWasZ));landWasX=landX;landWasZ=landZ;
+        patchStep(patch,sea,viewVolume(view),q,wall);
+    }
+    void restart(){storm=moods[opt.mood].storm;seaReset(sea,storm);zone.fresh=patch.fresh=true;viewSurface(view,sea);fresh=true;say(L"New sea");}
     void fullscreen(){
         full=!full;
         LONG style=GetWindowLongW(hwnd,GWL_STYLE);
@@ -204,6 +229,8 @@ public:
                 case 'O':optimize(!opt.tuned);look(opt.tuned?L"Optimization on":L"Optimization off");break;
                 case 'C':if(boat.ready){opt.view=(opt.view+1)%4;if(opt.view==2&&!keeper.ready)opt.view=3;aYaw=0;fresh=true;say(viewNames[opt.view]);}break;
                 case 'L':opt.hour=(opt.hour+1)%3;say(hourName());break;
+                case 'X':opt.look.surf=(opt.look.surf+1)%5;look(wstring(surfNames[opt.look.surf])+(models?L"":L".  There is no island here"));break;
+                case 'J':opt.look.sun^=1;look(wstring(opt.look.sun?L"Light from the side":L"Light behind the lighthouse")+(opt.look.clouds<2&&!(opt.look.moon&&opt.hour)?L".  There is no sun or moon out: press K for extreme clouds":L""));break;
                 case 'K':opt.look.clouds=(opt.look.clouds+1)%3;look(cloudNames[opt.look.clouds]);break;
                 case 'G':opt.look.mist=(opt.look.mist+1)%3;look(mistNames[opt.look.mist]);break;
                 case 'V':opt.look.rain=(opt.look.rain+1)%3;look(rainNames[opt.look.rain]);break;
@@ -257,11 +284,13 @@ public:
                         k=meshLoad((dir/L"Island.glb").wstring(),decodePicture,4096);
         MeshModel man;boat.load(b);
         if(opt.man){man=meshLoad((dir/L"OldMan.glb").wstring(),decodePicture,4096);keeper.load(man,boat);meshBend(man,keeper.bones);}
+        rock=rockGrid(k,SeaDepth+IslandHigh);
         const MeshModel* all[4]={&b,&l,&k,opt.man?&man:nullptr};models=modelsCreate(all);
         const float3* p=l.spot("Lamp_Centre");if(!p)throw std::runtime_error("Lighthouse.glb has no Lamp_Centre marker.");
         lampSpot=*p;
         land.on=true;landX=camX-290*.96;landZ=camZ-290*.28;
-        // The door looks towards the open sea where you start.
+        if(opt.behind){landX=camX+290*.96;landZ=camZ+290*.28;}
+        // The door looks towards the open sea where you start, away from the waves.
         land.az=make_float3(.891f,0,.454f);land.ax=make_float3(land.az.z,0,-land.az.x);
     }
     void launch(bool first=false){
@@ -269,7 +298,7 @@ public:
         if(first){x=camX;z=camZ;}else if(opt.view==3){x=camX+std::cos(yaw)*20;z=camZ+std::sin(yaw)*20;}
         float a=float(x-SeaL*std::floor(x/SeaL)),b=float(z-SeaL*std::floor(z/SeaL));
         boat.drop(x,view.look.highest(a,b,6.f)+(first?2.2f:4.5f),z,2.75f);
-        if(first){seenX=boat.x;seenY=boat.y;seenZ=boat.z;}
+        if(first){seenX=boat.x;seenY=boat.y;seenZ=boat.z;if(opt.view==3){camX+=std::cos(yaw)*opt.ahead;camZ+=std::sin(yaw)*opt.ahead;}}
         boatWas=pose();oarWas[0]=oarPose(0);oarWas[1]=oarPose(1);still=0;zone.fresh=true;
     }
     SeaPose oarPose(int k)const{SeaPose p;p.on=boat.ready;boat.oarAxes(k,p.o,p.ax,p.ay,p.az);return p;}
@@ -311,7 +340,7 @@ public:
                 g.DrawString(t.c_str(),-1,&f,PointF(x*k+k,y*k+k),&d);g.DrawString(t.c_str(),-1,&f,PointF(x*k,y*k),&b);
             };
             text(18,12,25,true,L"Ocean");
-            wstring s=wstring(moods[opt.mood].name)+L"    "+hourName()+(opt.look.clouds?wstring(L"    ")+cloudNames[opt.look.clouds]:wstring())+(opt.look.moon&&opt.hour?wstring(L"    ")+moonNames[opt.look.moon]:wstring())+(opt.look.mist?wstring(L"    ")+mistNames[opt.look.mist]:wstring())+(opt.look.rain?wstring(L"    ")+rainNames[opt.look.rain]:wstring())+(paused?L"    Paused":L"");
+            wstring s=wstring(moods[opt.mood].name)+L"    "+hourName()+(opt.look.clouds?wstring(L"    ")+cloudNames[opt.look.clouds]:wstring())+(opt.look.moon&&opt.hour?wstring(L"    ")+moonNames[opt.look.moon]:wstring())+(opt.look.sun?L"    Side light":L"")+(opt.look.surf?wstring(L"    ")+surfNames[opt.look.surf]:wstring())+(opt.look.mist?wstring(L"    ")+mistNames[opt.look.mist]:wstring())+(opt.look.rain?wstring(L"    ")+rainNames[opt.look.rain]:wstring())+(paused?L"    Paused":L"");
             text(20,45,15,false,s);
             const float k2=boat.ready?19.f:0.f;
             if(help){
@@ -321,7 +350,7 @@ public:
                 if(boat.ready)text(20,103,13,false,wstring(viewNames[opt.view])+L"    "+fineName()+(boat.upright()<0?L"    Capsized! Press T":L""),205);
                 text(20,114+k2,13,false,L"1 \u2013 5   calm to monster storm",205);
                 text(20,133+k2,13,false,boat.ready?L"W A S D   row       C   camera       T   drop the boat again       Drag   look       Scroll   distance":L"W A S D   move       Drag   look       Scroll   height",205);
-                text(20,152+k2,13,false,L"L   day, dusk, night       M   moon       K   clouds       G   fog       V   rain       Q   quality       R   new sea       Space   pause",205);
+                text(20,152+k2,13,false,L"L   day, dusk, night       J   light from the side       X   surf       M   moon       K   clouds       G   fog       V   rain       Q   quality       R   new sea       Space   pause",205);
                 text(20,171+k2,13,false,L"P   path tracing       N   samples       B   bounces       [  ]   water clarity",205);
                 text(20,190+k2,13,false,L"U   DLSS mode       Y   Ray Reconstruction       F   fine water       O   optimization",205);
                 text(20,209+k2,13,false,L"F11   fullscreen       F12   screenshot       H   hide this",205);
@@ -367,11 +396,17 @@ public:
     // lighthouse on the horizon: it gives way before you reach it.
     void keepNear(){
         constexpr double lap=SeaL*64;
-        const bool on=boat.ready&&opt.view<3;
-        double x=on?boat.x:camX,z=on?boat.z:camZ,mx=-lap*std::floor(x/lap),mz=-lap*std::floor(z/lap);
-        if(std::abs(mx)>1||std::abs(mz)>1){camX+=mx;camZ+=mz;boat.x+=mx;boat.z+=mz;seenX+=mx;seenZ+=mz;landX+=mx;landZ+=mz;fresh=true;x+=mx;z+=mz;}
-        double dx=landX-x,dz=landZ-z,d=std::sqrt(dx*dx+dz*dz),want=std::clamp(d,235.,330.);
-        if(d>1&&want!=d){landX=x+dx*want/d;landZ=z+dz*want/d;}
+        const bool follow=boat.ready&&opt.view<3;
+        const double x=follow?boat.x:camX,z=follow?boat.z:camZ,mx=-lap*std::floor(x/lap),mz=-lap*std::floor(z/lap);
+        if(std::abs(mx)>1||std::abs(mz)>1){camX+=mx;camZ+=mz;boat.x+=mx;boat.z+=mz;seenX+=mx;seenZ+=mz;landX+=mx;landZ+=mz;fresh=true;}
+        auto hold=[&](double x,double z,double least,double most){
+            const double dx=landX-x,dz=landZ-z,d=std::sqrt(dx*dx+dz*dz),want=std::clamp(d,least,most);
+            if(d>1&&want!=d){landX=x+dx*want/d;landZ=z+dz*want/d;}
+        };
+        // The island never gets out of sight. The boat stays clear of it, but a free camera
+        // may fly right up to the rock.
+        if(!follow)hold(camX,camZ,boat.ready?0.:235.,330.);
+        if(boat.ready)hold(boat.x,boat.z,235.,follow?330.:1e9);
     }
     SeaCamera camera()const{
         SeaCamera c;
@@ -433,6 +468,8 @@ public:
         sea.tuned=zone.tuned=view.tuned=opt.tuned;
         hour+=(opt.hour-hour)*(1.f-std::exp(-wall*1.1f));
         if(std::abs(opt.hour-hour)<.002f)hour=float(opt.hour);
+        swing+=(opt.look.sun-swing)*(1.f-std::exp(-wall*1.1f));
+        if(std::abs(opt.look.sun-swing)<.002f)swing=float(opt.look.sun);
         double a=now();
         if(step){
             // The forcing changes over a few seconds, like a squall arriving.
@@ -444,23 +481,26 @@ public:
                 auto level=[this](double x,double z){return view.look.height(float(x-SeaL*std::floor(x/SeaL)),float(z-SeaL*std::floor(z/SeaL)));};
                 boat.step(sea,zone.impl?&zone:nullptr,viewVolume(view),wall,level);
             }else{sea.top=viewVolume(view).peak;seaStep(sea,wall);}
+            surfWater();surfStep(wall);
             viewSurface(view,sea,zone.impl?&zone:nullptr);clock+=wall;
             if(clock>7200.f)clock=0;
         }
         if(keeper.ready)keeper.update(boat,step?wall:0.f,opt.view==2);
         moveCamera(wall);
         if(timed){cudaDeviceSynchronize();physicsMs=(now()-a)*1000;a=now();}
-        SeaFrame f;f.w=w;f.h=h;f.cam=camera();f.prev=fresh?f.cam:last;f.time=clock;f.storm=storm;f.hour=hour;f.reset=fresh;f.index=frame++;
+        SeaFrame f;f.w=w;f.h=h;f.cam=camera();f.prev=fresh?f.cam:last;f.time=clock;f.storm=storm;f.hour=hour;f.swing=swing;f.reset=fresh;f.index=frame++;
         if(models){
             f.models=models;f.boat=pose();f.boat0=fresh?f.boat:boatWas;boatWas=f.boat;f.zone=zone.impl?&zone:nullptr;f.keeper=keeper.ready?keeper.bones:nullptr;
             for(int k=0;k<2;k++){f.oar[k]=oarPose(k);f.oar0[k]=fresh?f.oar[k]:oarWas[k];oarWas[k]=f.oar[k];}
-            land.o=make_float3(float(landX),SeaDepth+19.6f,float(landZ));f.land=land;
+            land.o=make_float3(float(landX),SeaDepth+IslandHigh,float(landZ));f.land=land;
             f.lamp=make_float3(land.o.x+land.ax.x*lampSpot.x+land.az.x*lampSpot.z,land.o.y+lampSpot.y,land.o.z+land.ax.z*lampSpot.x+land.az.z*lampSpot.z);
         }
         f.look=opt.look;f.delta=step?wall:0.f;
         // A paused, untouched view keeps gathering light and cleans itself up.
-        const bool rest=!step&&!fresh&&std::memcmp(&f.cam,&last,sizeof last)==0&&hour==float(opt.hour);
+        const bool rest=!step&&!fresh&&std::memcmp(&f.cam,&last,sizeof last)==0&&hour==float(opt.hour)&&swing==float(opt.look.sun);
         still=rest?std::min(still+1,4096):0;f.still=still;
+        f.patch=patch.impl?&patch:nullptr;
+        if(step||fresh)viewShore(view,f,step?wall:0.f,patch.impl?&patch:nullptr);
         const uchar4* p=viewDraw(view,sea,f);
         if(!view.status.problem.empty()){
             if(opt.bench||opt.check)throw std::runtime_error(view.status.problem);
@@ -515,13 +555,14 @@ public:
         double mean=0;for(double a:all)mean+=a;mean/=all.size();
         auto h0=seaHealth(sea);
         cudaDeviceProp d{};cudaGetDeviceProperties(&d,0);
-        log<<"Ocean 2.1    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
+        log<<"Ocean 2.2    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
            <<fs::path(describe(opt.look,view.status)).string()<<"\n"<<"Optimization "<<(opt.tuned?"on":"off")<<"\n"
-           <<sea.count<<" particles    "<<(seaBytes(sea)+seaBytes(zone)+viewBytes(view)+modelsBytes(models))/1048576.<<" MiB\n"
+           <<sea.count<<" particles    "<<(seaBytes(sea)+seaBytes(zone)+seaBytes(patch)+viewBytes(view)+modelsBytes(models))/1048576.<<" MiB\n"
            <<"Mean ms    water and surface "<<physics/opt.frames<<"    drawing "<<draw/opt.frames<<"    frame "<<mean<<"    p95 "<<all[size_t(all.size()*.95)]<<"\n"
            <<"Throughput "<<1000/mean<<" fps\n"
            <<"Invalid "<<h0.invalid<<"    Outside "<<h0.outside<<"    Spray "<<h0.spray<<" of "<<sea.cap<<"    Mean height "<<h0.y<<"    Peak speed "<<h0.peak<<"\n";
         if(zone.impl){auto z=seaHealth(zone);log<<fs::path(fineName()).string()<<"    "<<zone.count-int(z.spare)<<" fine particles    invalid "<<z.invalid<<" outside "<<z.outside<<" spray "<<z.spray<<"\n";if(z.invalid||z.outside)return 1;}
+        if(patch.impl){auto z=seaHealth(patch);log<<fs::path(surfNames[opt.look.surf]).string()<<"    "<<patch.count-int(z.spare)<<" particles    "<<seaBytes(patch)/1048576.<<" MiB    invalid "<<z.invalid<<" outside "<<z.outside<<" spray "<<z.spray<<"\n";if(z.invalid||z.outside)return 1;}
         if(boat.ready)log<<"Boat at "<<boat.x<<" "<<boat.y<<" "<<boat.z<<"    upright "<<boat.upright()<<"    speed "<<std::sqrt(Boat::dot(boat.v,boat.v))<<"\n";
         if(!opt.shot.empty())save(p,opt.shot);
         if(opt.profile){
@@ -655,6 +696,33 @@ public:
             log<<fs::path(hours[at]).string()<<"    rain "<<rain<<(full==2?" with extreme clouds and fog":full?" with clouds and fog":"")<<"    brightness "<<b[0]<<" fast, "<<b[1]<<" path traced"<<std::endl;
             if(!(b[0]>2&&b[1]>2&&b[0]<250&&b[1]<250)||std::abs(b[0]-b[1])>.25*b[0]+4)throw std::runtime_error("Rain broke the picture");
         }
+        // Light from the side and the surf at the island, in every storm.
+        if(models)for(int at=0;at<3;at++)for(int full=0;full<3;full++){
+            opt.hour=at;hour=float(at);double b[2];mood((at*3+full)%5);
+            for(int path=0;path<2;path++){
+                opt.look=SeaQuality{};opt.look.sun=1;swing=1;opt.look.surf=1;opt.look.moon=at?1:0;opt.look.clouds=full;opt.look.rain=full==1?2:0;opt.look.path=path!=0;opt.look.dlss=1;opt.look.rr=path!=0;
+                opt.tuned=path!=0;fresh=true;
+                const uchar4* p=nullptr;for(int i=0;i<150;i++)show(p=tick(i%9?1.f/60:1.f/24,false));
+                b[path]=light(p);
+            }
+            log<<fs::path(hours[at]).string()<<"    surf, light from the side, sky "<<full<<", storm "<<moods[opt.mood].storm<<"    lift "<<view.swell<<"    brightness "<<b[0]<<" fast, "<<b[1]<<" path traced"<<std::endl;
+            if(!(b[0]>2&&b[1]>2&&b[0]<250&&b[1]<250)||std::abs(b[0]-b[1])>.25*b[0]+4)throw std::runtime_error("Side light or surf broke the picture");
+            if(view.upset||!(view.swell>.05f&&view.swell<16.f))throw std::runtime_error("The surf got out of hand");
+        }
+        verify("surf");swing=0;mood(2);
+        // Real surf at every size this card can hold: it must stay in one piece and keep its water.
+        if(models)for(int size=2;size<5;size++){
+            opt.look=SeaQuality{};opt.look.sun=1;opt.look.surf=size;opt.look.path=opt.look.rr=true;opt.look.dlss=1;opt.tuned=true;mood(size+1);fresh=true;
+            const uchar4* p=nullptr;double ms=0;int first=0;
+            for(int i=0;i<420;i++){show(p=tick(i%50==49?1.f/24:1.f/60,false));if(i>=360)ms+=physicsMs/60;if(i==60&&patch.impl)first=patch.count-int(seaHealth(patch).spare);}
+            if(!patch.impl){log<<"Real surf "<<size-1<<" does not fit in the memory of this card"<<std::endl;break;}
+            auto z=seaHealth(patch);const int now=patch.count-int(z.spare);
+            log<<"Real surf "<<size-1<<"    "<<now<<" particles, "<<first<<" at the start    "<<seaBytes(patch)/1048576.<<" MiB    all water "<<ms<<" ms    lift "<<view.swell<<"    peak speed "<<z.peak<<"    invalid "<<z.invalid<<" outside "<<z.outside<<"    brightness "<<light(p)<<std::endl;
+            if(z.invalid||z.outside||now<.85*first||now>1.15*first||view.upset)throw std::runtime_error("The real surf broke");
+            if(!(light(p)>2&&light(p)<250))throw std::runtime_error("The real surf broke the picture");
+        }
+        opt.look=SeaQuality{};opt.tuned=false;mood(2);surfWater();
+        verify("real surf");
         // The moon with and without clouds, alone and with all the weather there is.
         for(int at=0;at<3;at++)for(int moon=1;moon<3;moon++)for(int full=0;full<4;full++){
             opt.hour=at;hour=float(at);double b[2];
@@ -668,7 +736,7 @@ public:
             if(!(b[0]>2&&b[1]>2&&b[0]<250&&b[1]<250)||std::abs(b[0]-b[1])>.25*b[0]+4)throw std::runtime_error("The moon broke the picture");
         }
         opt.hour=0;hour=0;opt.tuned=false;opt.look=SeaQuality{};opt.look.path=opt.look.rr=true;opt.look.dlss=1;
-        mood(4);for(int i=0;i<240;i++){if(i%20==19)opt.look.clouds=(opt.look.clouds+1)%3;if(i%30==29)opt.look.mist=(opt.look.mist+1)%3;if(i%25==24)opt.look.rain=(opt.look.rain+1)%3;if(i%35==34)opt.look.moon=(opt.look.moon+1)%3;if(i%80==79)opt.hour=(opt.hour+1)%3;show(tick(1.f/60,false));}
+        mood(4);for(int i=0;i<240;i++){if(i%20==19)opt.look.clouds=(opt.look.clouds+1)%3;if(i%30==29)opt.look.mist=(opt.look.mist+1)%3;if(i%25==24)opt.look.rain=(opt.look.rain+1)%3;if(i%35==34)opt.look.moon=(opt.look.moon+1)%3;if(i%80==79)opt.hour=(opt.hour+1)%3;if(i%55==54)opt.look.sun^=1;if(i%45==44)opt.look.surf=(opt.look.surf+1)%4;show(tick(1.f/60,false));}
         verify("switching clouds, fog and light in a monster storm");opt.hour=0;hour=0;
         w=1000;h=620;for(int i=0;i<4;i++)show(tick(1.f/60,false));
         if(!view.status.neural)throw std::runtime_error("DLSS stopped after a resize");
@@ -707,6 +775,10 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
             else if(k==L"--extreme")o.look.clouds=2;
             else if(k==L"--fog")o.look.mist=std::clamp(std::stoi(next()),0,2);
             else if(k==L"--rain")o.look.rain=std::clamp(std::stoi(next()),0,2);
+            else if(k==L"--side")o.look.sun=1;
+            else if(k==L"--ahead")o.ahead=std::stof(next());     // free camera: start this much closer to the island
+            else if(k==L"--behind"){o.behind=true;o.yaw-=3.14159265f;}      // start on the side where the waves hit the rock
+            else if(k==L"--surf")o.look.surf=std::clamp(std::stoi(next()),0,4);
             else if(k==L"--moon")o.look.moon=std::clamp(std::stoi(next()),0,2);
             else if(k==L"--friends")o.look.friends=std::clamp(std::stoi(next()),0,2);
             else if(k==L"--profile")o.profile=true;

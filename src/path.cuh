@@ -33,9 +33,9 @@ DEV float3 heaven(const Shot& s,float3 d,int bounce){
     if(s.moon.x>0.f)c=c+moonHalo(s,d,s.air.clouds?softOpen(s.air,d):1.f);
     return c;
 }
-template<class S> DEV float lampVisible(const Field& f,const S& c,const Shot& s,float3 p,float3 n,float3 l){
+template<class S,class Waters> DEV float lampVisible(const Waters& f,const S& c,const Shot& s,float3 p,float3 n,float3 l){
     if(l.y<=0.f)return 0.f;
-    float far=fminf(90.f,(f.peak-p.y)/fmaxf(.02f,l.y)+1.f);
+    float far=fminf(90.f,(f.crest-p.y)/fmaxf(.02f,l.y)+1.f);
     Hit h=noHit(40.f);
     if(traceScene<true>(c,p+n*.05f,l,.05f,h,Aboard))return 0.f;
     return seaHit(f,c,p+n*.45f+l*.3f,l,.2f,far,70)>0.f?0.f:1.f;
@@ -46,7 +46,7 @@ DEV void setOut(Walk& w,const Skin& k,float3 d,unsigned seed){
     w.k=k;w.d=d;w.sum=make_float3(0.f,0.f,0.f);w.left=make_float3(1.f,1.f,1.f);w.seed=seed;w.b=0;w.inside=false;
 }
 // Choose where it goes from this surface. True: it ends here and sum is its light.
-template<bool lamp,class S> DEV bool turn(const Field& f,const Shot& s,const S& c,Walk& w){
+template<bool lamp,class S,class Waters> DEV bool turn(const Waters& f,const Shot& s,const S& c,Walk& w){
     Skin& k=w.k;float3 &d=w.d,&sum=w.sum,&left=w.left;unsigned& seed=w.seed;bool& inside=w.inside;
     const int b=w.b;
     const float foam=k.foam*(inside?.8f:1.f);
@@ -136,7 +136,7 @@ DEV bool halt(const Shot& s,Walk& w){
     return true;
 }
 // Follow it to the next surface. True: it is done and sum is its light.
-template<bool lamp> DEV bool stride(const Field& f,const Shot& s,const Scene& c,Walk& w){
+template<bool lamp,class Waters> DEV bool stride(const Waters& f,const Shot& s,const Scene& c,Walk& w){
     if(turn<lamp>(f,s,c,w))return true;
     Skin& k=w.k;float3 &d=w.d,&sum=w.sum,&left=w.left;unsigned& seed=w.seed;const bool inside=w.inside;
     const int b=w.b;
@@ -165,7 +165,7 @@ template<bool lamp> DEV bool stride(const Field& f,const Shot& s,const Scene& c,
     }
     return halt(s,w);
 }
-template<bool lamp> DEV float3 tracePath(const Field& f,const Shot& s,const Scene& c,const Skin& k,float3 d,unsigned seed){
+template<bool lamp,class Waters> DEV float3 tracePath(const Waters& f,const Shot& s,const Scene& c,const Skin& k,float3 d,unsigned seed){
     Walk w;setOut(w,k,d,seed);
     while(!stride<lamp>(f,s,c,w));
     return w.sum;
@@ -202,7 +202,7 @@ DEV bool project(const Shot& s,float3 p,float& x,float& y,float& dist){
 }
 struct Flow {const float2* pair;int row,plane,cells;float cell;const float2* fine=nullptr;int frow=0,fplane=0,fcells=0;float fcell=0;};
 // Water velocity in units per solver second, just below the surface.
-DEV float3 waterSpeed(const Field& f,const Flow& q,float3 p,float3 n){
+template<class Waters> DEV float3 waterSpeed(const Waters& f,const Flow& q,float3 p,float3 n){
     if(!q.pair)return make_float3(0.f,0.f,0.f);
     const bool close=q.fine&&fineness(f,p)>.5f;
     const float L=close?ZoneL:SeaL,cell=close?q.fcell:q.cell;
@@ -230,8 +230,8 @@ DEV void keepPath(const Reservoirs& a,int id,const Pool& r,float3 broad,float t,
         if(last){a.past[id]=out;a.pastValue[id]=value;}
     }
 }
-template<bool spatial,bool lamp>
-__global__ void resample(Field f,Shot s,Scene c,Flow flow,Reservoirs a,int sample){
+template<bool spatial,bool lamp,class Waters>
+__global__ void resample(Waters f,Shot s,Scene c,Flow flow,Reservoirs a,int sample){
     int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
     if(px>=s.w||py>=s.h)return;
     const int id=px+py*s.w;
@@ -312,8 +312,8 @@ DEV Skin ground(const Errands& e,int id){
     return k;
 }
 // The same choices as in resample, before any light is known.
-template<bool spatial>
-__global__ void plan(Field f,Shot s,Scene c,Flow flow,Reservoirs a,Errands e,int sample){
+template<bool spatial,class Waters>
+__global__ void plan(Waters f,Shot s,Scene c,Flow flow,Reservoirs a,Errands e,int sample){
     int px=blockIdx.x*blockDim.x+threadIdx.x,py=blockIdx.y*blockDim.y+threadIdx.y;
     if(px>=s.w||py>=s.h)return;
     const int id=px+py*s.w;
@@ -433,8 +433,8 @@ DEV int arrive(const Shot& s,const Crowd& q,const Errands& e,unsigned task,const
     if(h.id)q.hit[task]=make_float4(h.t,h.u,h.v,bits(h.id));
     return h.id?OnSolid:OnWater;
 }
-template<bool lamp>
-__global__ void embark(Field f,Shot s,QuickScene c,Errands e,Crowd q){
+template<bool lamp,class Waters>
+__global__ void embark(Waters f,Shot s,QuickScene c,Errands e,Crowd q){
     const unsigned tiles=unsigned((s.w+7)/8)*unsigned((s.h+3)/4)*32u,total=2u*tiles;
     for(unsigned first;;){
         const unsigned at=fetch(q.count+2*Lines,first);
@@ -453,8 +453,8 @@ __global__ void embark(Field f,Shot s,QuickScene c,Errands e,Crowd q){
         enqueue(q,to,ToModels,ToWade,task);
     }
 }
-template<bool lamp,bool solid>
-__global__ void turnAt(Field f,Shot s,QuickScene c,Errands e,Crowd q){
+template<bool lamp,bool solid,class Waters>
+__global__ void turnAt(Waters f,Shot s,QuickScene c,Errands e,Crowd q){
     const int line=solid?OnSolid:OnWater;
     const unsigned total=q.count[line];
     for(unsigned first;;){
@@ -475,7 +475,8 @@ __global__ void turnAt(Field f,Shot s,QuickScene c,Errands e,Crowd q){
         enqueue(q,to,ToModels,ToWade,task);
     }
 }
-__global__ void lookForWater(Field f,Shot s,QuickScene c,Errands e,Crowd q){
+template<class Waters>
+__global__ void lookForWater(Waters f,Shot s,QuickScene c,Errands e,Crowd q){
     const int line=ToWater;
     const unsigned total=q.count[line];
     for(unsigned first;;){
@@ -495,7 +496,8 @@ __global__ void lookForWater(Field f,Shot s,QuickScene c,Errands e,Crowd q){
         enqueue(q,to,MoreModels,OnSolid,task);
     }
 }
-__global__ void lookBesideHull(Field f,Shot s,QuickScene c,Errands e,Crowd q){
+template<class Waters>
+__global__ void lookBesideHull(Waters f,Shot s,QuickScene c,Errands e,Crowd q){
     const unsigned total=q.count[Beside];
     for(unsigned first;;){
         const unsigned i=fetch(q.count+Lines+Beside,first);
@@ -544,7 +546,8 @@ __global__ void lookForModels(Shot s,QuickScene c,Errands e,Crowd q){
         if(more)enqueue(q,to,OnWater,OnSolid,task);else enqueue(q,to,Beside,ToWade,task);
     }
 }
-__global__ void wadeOn(Field f,Shot s,Errands e,Crowd q){
+template<class Waters>
+__global__ void wadeOn(Waters f,Shot s,Errands e,Crowd q){
     const unsigned total=q.count[ToWade];
     for(unsigned first;;){
         const unsigned i=fetch(q.count+Lines+ToWade,first);

@@ -10,7 +10,7 @@ struct Extreme {
     cudaArray_t bodyArray=nullptr,shadeArray=nullptr,billowArray=nullptr;
 #endif
     TowerLight light{};float3 shadeWay{};            // what the shadows were worked out for
-    float litHour=-1,litMoon=-1;                     // and the light
+    float litHour=-1,litMoon=-1,litSwing=0;          // and the light
     int shading=0,painting=0;                        // parts still to do
     bool ready=false,shows=false;                    // the map can be shown, and is
     // Lightning: painted ahead of time, then it flickers.

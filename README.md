@@ -2,12 +2,19 @@
 
 Row an old man and his wooden boat through an endless storm. Every wave near you is simulated water, not an animated surface. The hull floats on the water pressure, the oar blades push the water, and that push is what moves the boat and leaves the wake.
 
+**Engine: none. It's CUDA.** The water, the boat physics and the light are written from scratch. NVIDIA's DLSS sharpens the picture.
+
+![A lighthouse on a rocky island in a storm at golden hour. Waves break on the cliff below it, throw spray up the rock and pour back between the boulders.](docs/surf.webp)
+
+*56 million simulated particles breaking on a photoscanned rock ([watch it in full](docs/surf.mp4)). This is the finest of the five surf settings, filmed frame by frame on an RTX 4090. It plays at about 11 fps there. The cheap setting plays at about 29.*
+
 ![An old man rows a wooden boat over storm waves at dusk. Under a dark ceiling of cloud, towers of cloud glow red at the horizon behind a lighthouse, and lightning goes off inside one of them.](docs/storm.webp)
 
-*Path traced in real time on an RTX 4090, with Extreme clouds. Watch it in full: [dusk](docs/storm.mp4), [moonlit night](docs/night.mp4). The film and some of the pictures below are from before version 2.1 and show the old island.*
+*Path traced in real time on an RTX 4090, with Extreme clouds. Watch it in full: [dusk](docs/storm.mp4), [moonlit night](docs/night.mp4). These two films and some of the pictures below are from before version 2.1 and show the old island.*
 
 | | |
 | --- | --- |
+| ![Golden light from the side falls on the cliff, the cottage and the landing steps. Surf breaks against the wall below.](docs/surf_dusk.jpg) | ![He rows in golden light towards a breaking wave. The lit lighthouse stands on its island behind it.](docs/rowing_dusk.jpg) |
 | ![The lighthouse and cottage on their cliff at dusk, dark against glowing clouds. The lamp is lit and stone steps lead down to the water.](docs/island_dusk.jpg) | ![The island by day through a long lens: a rocky cliff with grass on top, boulders around it, and steps that end in the waves.](docs/island_day.jpg) |
 | ![The old man from the stern seat at dusk, dark against an orange horizon with red cloud towers.](docs/dusk.jpg) | ![By day the sun lights the lighthouse. White cloud towers stand along the horizon below a layer of low cloud.](docs/day.jpg) |
 | ![At night the moon stands between low clouds and cloud towers with bright rims, and draws a silver path on the sea.](docs/night.jpg) | ![He rows through a downpour. A wave breaks in front of the boat and the lighthouse fades into the rain.](docs/rain.jpg) |
@@ -39,10 +46,12 @@ The build puts the models and the DLSS runtime files beside `Ocean.exe`.
 
 | Key | Action |
 | --- | --- |
-| **W A S D** | Row: ahead (where the bow points), turn, back. **W** with **A** or **D** rows on one side only. In the free camera, move over the water |
+| **W A S D** | Row: ahead (where the bow points), turn, back. **W** with **A** or **D** rows on one side only. In the free camera, move over the water, right up to the island. Hold **Shift** to go faster |
 | **1** to **5** | Calm, Swell, Rough, Storm, Monster storm |
 | **L** | Gray day, Dusk, Night |
 | **K** | Clouds: off, a layer of clouds, or Extreme: cloud towers on the horizon, a real sun and lightning |
+| **J** | Sun and moon behind the lighthouse, or off to the side so that they light the front of the island |
+| **X** | Surf at the island: off, on, or real water in cells of 17, 12.5 or 8.3 cm. See [Surf](#surf) |
 | **M** | Moon at dusk and night: off, moon, big moon. With Extreme clouds it comes out at night only |
 | **G** | Sea fog: off, light, thick |
 | **V** | Rain: off, light, downpour |
@@ -75,6 +84,20 @@ Measured on an RTX 4090 at 2560 x 1440 while rowing in the Rough setting. Path t
 
 The first row was measured with version 1.9, Extreme clouds with 2.0 and the others with 1.6. The scanned island in 2.1 adds about 0.3 ms per frame to path tracing while it is in the distance. The old man costs 1 to 3 fps while the camera follows the boat. The view through his eyes is slower, about 31 fps with Optimization. Clouds take about 0.5 ms per frame, Extreme clouds 1.4 ms, rain about 0.5 ms and fog about 0.3 ms. The moon costs too little to tell apart from the difference between runs.
 
+### Surf
+
+| Surf | Particles added | Speed | GPU memory |
+| --- | ---: | ---: | ---: |
+| Off (default) | 0 | 31 fps | 6.4 GB |
+| On | 0 | 29 fps | 6.4 GB |
+| Real water, 17 cm cells | 7 million | 20 to 22 fps | 7.8 GB |
+| Real water, 12.5 cm cells | 17 million | 19 to 20 fps | 9.9 GB |
+| Real water, 8.3 cm cells | 56 million | 11 fps | 17 GB |
+
+Path tracing with Extreme clouds and Optimization on, version 2.2. These runs had the stage timers on, so compare them with each other and not with the table above. The simple surf is the one to play with. The real one is there because it can be, and for faster graphics cards to come.
+
+### Optimization
+
 Optimization starts off. Press **O** to switch it on. It keeps the fine water only near the surface, skips empty air and models that a ray cannot hit, and runs the path tracer as a row of small programs instead of a big one. The light is the same, but the waves and spray around the boat do not match exactly.
 
 ## How it works
@@ -87,8 +110,9 @@ Optimization starts off. Press **O** to switch it on. It keeps the fine water on
 - **The clouds** are a ray-marched layer between about 600 and 2200 m, lit by the sun or moon. Stronger storms close the sky. They are painted into a map of the whole sky, a sixteenth of it per frame. Water reflections and daylight read the same map, so clouds cost little.
 - **The Extreme clouds** are towers up to 10 km high, 25 to 45 km away. They are piled up once from about 400,000 balls, and billows are carved out of them while rays walk through. The air has its own colour: blue light scatters out of it first, so a low sun turns red and the tops still glow after it has set. By day the sun lights the boat directly. From a rough sea upwards a dark ceiling moves in overhead, open towards the lighthouse, and from dusk on lightning goes off inside the towers. See Schneider and Vos, [The Real-time Volumetric Cloudscapes of Horizon Zero Dawn](https://www.guerrilla-games.com/read/the-real-time-volumetric-cloudscapes-of-horizon-zero-dawn), and Hillaire, [A Scalable and Production Ready Sky and Atmosphere Rendering Technique](https://doi.org/10.1111/cgf.14050).
 - **The island** is photoscanned rock: a real sea cliff, bent into a closed shore. The boulders take their shape and surface from the same scan. The tide line, barnacles, seaweed, grass, steps and landing are generated on top. The lighthouse and cottage are modelled and weathered in code.
+- **The surf** comes in two kinds. The simple one runs a small flat wave solver around the outline of the rock: waves pile up in the bays, slap against the cliff and lie calmer behind it, with foam, spray and wet stone on top. The real one puts the same particle water as the rest of the sea around the island, with the scanned rock standing in it. Waves bend around the boulders, run up the stone and fall back into the next one. The landing is on the sheltered side, so the big hits are at the back.
 - **The fog** lies on the water and drifts in banks. The lighthouse beams show up where they cross it.
-- **The moon** stands to the left of the lighthouse. Clouds drift across it, glow at their edges and dim its light on the sea. It lights the foam, wood, fog and rain, and leaves a glittering path on the waves.
+- **The moon** stands to the left of the lighthouse, or off to the side. Clouds drift across it, glow at their edges and dim its light on the sea. It lights the foam, wood, fog and rain, and leaves a glittering path on the waves.
 - **The rain** follows the wind, which gusts, turns and swirls. It crosses the sea in sheets and blows harder in a stronger storm. Wood and stone get dark and glossy when wet.
 - **The renderer** marches rays through the 3-D water. The optional path tracer reuses samples between pixels and frames. See Lin et al., [Generalized Resampled Importance Sampling](https://research.nvidia.com/labs/rtr/publication/lin2022generalized/).
 
@@ -98,7 +122,9 @@ Optimization starts off. Press **O** to switch it on. It keeps the fine water on
 - The wake fades when it leaves the 8 m square.
 - The old man's face does not move, and his coat follows his bones instead of the wind.
 - The torn pattern in thin foam and the finest wind ripples are drawn on top of the simulation.
-- The lighthouse stays on the horizon. You cannot reach it, and waves pass through its shore.
+- The lighthouse stays on the horizon. You cannot row to it, but the free camera can fly there.
+- With the surf off, waves pass through the island. Spray from the surf does not reach the boat.
+- The finest real surf can show a flat hazy strip above the horizon and pale curtains between the rocks.
 - The moon does not move across the sky or change its phase.
 - Rain does not push the water or fill the boat, and the wind does not push the boat.
 - The cloud towers billow slowly but do not grow or fall apart. Lightning shows as a glow inside them, without bolts.
@@ -115,6 +141,8 @@ The game loads the `.glb` files in [models](models). They open in Blender with t
 
 - [sea.cu](src/sea.cu), [relax.cuh](src/relax.cuh): the water solver and its pressure solve.
 - [zone.cuh](src/zone.cuh): the fine water that travels with the boat.
+- [surf.h](src/surf.h), [surf.cuh](src/surf.cuh): the simple surf, its spray and the wet rock.
+- [rock.h](src/rock.h), [rock.cuh](src/rock.cuh): the real surf. Turns the island model into a solid that the water solver can hit.
 - [coupling.cuh](src/coupling.cuh), [hull.h](src/hull.h), [boat.h](src/boat.h): the hull, the oars and how they trade forces with the water.
 - [keeper.h](src/keeper.h): the old man's skeleton, worked out from the oars.
 - [view.cu](src/view.cu), [surface.cuh](src/surface.cuh), [shade.cuh](src/shade.cuh): the water surface and the fast renderer.
@@ -128,7 +156,7 @@ The game loads the `.glb` files in [models](models). They open in Blender with t
 
 `src\build\Ocean.exe --check --report check.txt` runs the built-in checks for every storm level, water quality and light setting. It takes a few minutes.
 
-`src\build\Ocean.exe --bench --width 1920 --height 1080 --warmup 600 --frames 480 --film clip.mjpeg` films 8 seconds at 60 frames per second. The other options, such as `--extreme`, `--hour 1`, `--storm 4` or `--lens 2` for a longer lens, set the scene. The file is a row of JPEG pictures, which FFmpeg can turn into a video.
+`src\build\Ocean.exe --bench --width 1920 --height 1080 --warmup 600 --frames 480 --film clip.mjpeg` films 8 seconds at 60 frames per second. The other options, such as `--extreme`, `--hour 1`, `--storm 4`, `--surf 1`, `--side` for light from the side or `--lens 2` for a longer lens, set the scene. `--view 3 --behind --ahead 130 --yaw .283` starts close to the side of the island where the waves hit. The file is a row of JPEG pictures, which FFmpeg can turn into a video.
 
 ## License
 

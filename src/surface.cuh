@@ -9,13 +9,13 @@ struct Skin {
     float3 paint;           // solids only
     float rough,metal,glow,open;
 };
-DEV float3 gradient(const Field& f,float3 p,float e){
+template<class Waters> DEV float3 gradient(const Waters& f,float3 p,float e){
     float3 n=make_float3(water(f,make_float3(p.x-e,p.y,p.z)).x-water(f,make_float3(p.x+e,p.y,p.z)).x,
                          water(f,make_float3(p.x,p.y-e,p.z)).x-water(f,make_float3(p.x,p.y+e,p.z)).x,
                          water(f,make_float3(p.x,p.y,p.z-e)).x-water(f,make_float3(p.x,p.y,p.z+e)).x);
     return unit(n+make_float3(0.f,1e-4f,0.f));
 }
-DEV float3 heightNormal(const Field& f,float x,float z,float span){
+template<class Waters> DEV float3 heightNormal(const Waters& f,float x,float z,float span){
     return unit(make_float3(seaLevel(f,x-span,z,span)-seaLevel(f,x+span,z,span),2.f*span,
                             seaLevel(f,x,z-span,span)-seaLevel(f,x,z+span,span)));
 }
@@ -40,8 +40,7 @@ DEV void foamAt(const Shot& s,Skin& k,float2 here,float t){
     k.foam=ramp(edge-.10f,edge+.24f,lace)*(.22f+.76f*cover);
     k.tone=.46f+.42f*lace+.24f*grain;
 }
-template<bool primary>
-DEV Skin skinAt(const Field& f,const Shot& s,float3 p,float3 d,float t){
+template<bool primary,class Waters> DEV Skin skinAt(const Waters& f,const Shot& s,float3 p,float3 d,float t){
     Skin k;
     k.p=p;k.width=t/s.focus;
     const float close=fineness(f,p);
@@ -158,8 +157,7 @@ DEV float torn(float foam,float3 a){
 }
 // Walk through the water. Adds the glow of the lit water on the way and thins
 // what lies behind. Returns the distance to the way out, or -1 in the deep.
-template<int steps>
-DEV float wade(const Field& f,const Shot& s,float3 p,float3 q,float jitter,float3& glow,float3& through,float stop=1e9f){
+template<int steps,class Waters> DEV float wade(const Waters& f,const Shot& s,float3 p,float3 q,float jitter,float3& glow,float3& through,float stop=1e9f){
     // Clear, slightly green coastal water. Light reaches further than it did in
     // the first version, so crests and foam below the surface show through.
     const float clear=1.f/fmaxf(.2f,s.clear);

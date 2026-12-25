@@ -160,7 +160,7 @@ DEV bool aboard(int solid){return solid==1||solid>3;}
 DEV Hit noHit(float far){Hit h;h.t=far;h.u=h.v=0.f;h.id=0u;return h;}
 // Water along a ray. The water volume runs on through the hull so that distant
 // copies of the tile show no hole. Here, beside the real boat, that part is skipped.
-template<class S> DEV float seaHit(const Field& f,const S& c,float3 o,float3 d,float t0,float far,int steps){
+template<class S,class Waters> DEV float seaHit(const Waters& f,const S& c,float3 o,float3 d,float t0,float far,int steps){
     const Hull& h=c.hull;
     if(!h.on)return traceWater(f,o,d,t0,far,steps);
     float3 r=o-h.c;
@@ -203,7 +203,7 @@ DEV float3 linearise(float4 c){
     return make_float3(g(c.x),g(c.y),g(c.z));
 }
 // What a solid looks like where a ray met it. width is the size of a pixel there.
-DEV Skin skinSolid(const Field& f,const Shot& s,const Scene& c,const Hit& h,float3 p,float3 d,float width,bool primary){
+template<class Waters> DEV Skin skinSolid(const Waters& f,const Shot& s,const Scene& c,const Hit& h,float3 p,float3 d,float width,bool primary){
     const int which=hitMesh(h),i=int(h.id&0xfffffffu);
     const SceneMesh& m=c.m[which];
     const MeshTri& t=m.tri[i];const MeshCorner& e=m.corner[i];const MeshMaterial& a=m.mat[t.mat];
@@ -255,9 +255,36 @@ k.rough=a.rough*P.w;k.metal=a.metal*R.z;
     // Spray and passing waves keep everything near the waterline dark and shiny.
     if(k.glow==0.f){
         const bool ours=aboard(which+1);
-        float level=ours?seaLevel(f,p.x,p.z,1.f):SeaDepth;
-        float wet=ramp(ours?1.5f:4.2f+3.f*s.storm,ours?-.2f:1.2f,p.y-level+noise(p.x*.5f+p.z*.35f,p.y*.4f+p.z*.3f)*(ours?.8f:2.f));
-        k.paint=k.paint*(1.f-.42f*wet);k.rough=mixf(k.rough,k.rough*.35f+.05f,wet);
+        float level=ours?seaLevel(f,p.x,p.z,1.f):SeaDepth,u=0.f,v=0.f;
+        bool surf=false;
+        if constexpr(Rolling<Waters>)surf=which==2&&f.surf.map&&ashore(f.surf,p.x+face.x*1.2f,p.z+face.z*1.2f,u,v);
+        float wet=surf?0.f:ramp(ours?1.5f:4.2f+3.f*s.storm,ours?-.2f:1.2f,p.y-level+noise(p.x*.5f+p.z*.35f,p.y*.4f+p.z*.3f)*(ours?.8f:2.f));
+        if(surf){
+            // Below the old waterline the model has plain sides. Deep troughs lay them bare,
+            // so weed and shells grow over them.
+            const float bare=ramp(SeaDepth+1.2f,SeaDepth-1.8f,p.y+2.6f*(noise(p.x*.42f+3.f,p.z*.42f+p.y*.30f)-.5f)+1.2f*(noise(p.x*1.6f,p.z*1.6f+p.y*1.1f)-.5f));
+            if(bare>0.f){
+                auto rag=[&](float3 q){return noise(q.x*1.3f+q.y*.9f,q.z*1.3f-q.y*.7f)+.55f*noise(q.x*3.4f-q.y*2.6f+9.f,q.z*3.4f+q.y*2.1f)+.3f*noise(q.x*8.f+q.y*6.f,q.z*8.f-q.y*5.f);};
+                const float e=.12f,h=rag(p);
+                const float3 up=make_float3(rag(p+make_float3(e,0,0))-h,rag(p+make_float3(0,e,0))-h,rag(p+make_float3(0,0,e))-h)*(.55f/e);
+                n=unit(n-(up-face*dot3(up,face))*(.55f*bare));if(dot3(n,d)>-.02f)n=unit(n-d*(dot3(n,d)+.06f));k.n=n;
+                const float w=__saturatef(h*.54f);
+                k.paint=mix(k.paint,mix(make_float3(.030f,.034f,.022f),make_float3(.110f,.105f,.080f),w*w),.88f*bare);k.rough=mixf(k.rough,.55f,.6f*bare);
+            }
+            // As high as the last waves reached. What they threw up runs down again in white threads.
+            const float2 a=f.surf.wet[int(u)+ShoreN*int(v)];
+            // Seen from the side it faces, like paper wrapped round the rock.
+            const float lx=(p.x-f.surf.o.x)*f.surf.ax.x+(p.z-f.surf.o.z)*f.surf.ax.z,lz=(p.x-f.surf.o.x)*f.surf.az.x+(p.z-f.surf.o.z)*f.surf.az.z;
+            const float nx=fabsf(face.x*f.surf.ax.x+face.z*f.surf.ax.z),nz=fabsf(face.x*f.surf.az.x+face.z*f.surf.az.z),q=nx*nx*nx/(nx*nx*nx+nz*nz*nz+1e-4f);
+            auto wrapped=[&](float a,float y){return mixf(noise(lx*a,y),noise(lz*a+19.f,y),q);};
+            const float ragged=wrapped(.55f,p.y*.35f+7.f)*2.2f+wrapped(2.3f,p.y*.9f)*.8f;
+            wet=ramp(a.x+.8f,a.x-1.2f,p.y+ragged-1.2f);
+            const float steep=1.f-.75f*__saturatef(face.y),fall=p.y+s.time*11.f*steep,far=__saturatef(1.6f-width*7.f);
+            const float thread=.5f+.70f*(wrapped(1.5f,fall*.055f)-.5f)+far*(.60f*(wrapped(4.1f,fall*.10f)-.5f)+.35f*(wrapped(9.f,fall*.24f)-.5f));
+            const float film=a.y*wet*ramp(.50f-.24f*a.y,1.04f-.14f*a.y,thread)*ramp(-.5f,3.5f,a.x-p.y);
+            k.paint=mix(k.paint*(1.f-.45f*wet),make_float3(.66f,.70f,.71f),.34f*film);k.rough=mixf(mixf(k.rough,k.rough*.28f+.05f,wet),.5f,film);
+        }else{
+        k.paint=k.paint*(1.f-.42f*wet);k.rough=mixf(k.rough,k.rough*.35f+.05f,wet);}
     }
     if(s.rain.wet>0.f&&k.glow==0.f){
         // Rain soaks what lies open to the sky: darker, and glossy where it lies flat.
