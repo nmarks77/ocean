@@ -13,7 +13,7 @@ constexpr float SeaL=SEA_TILE,SeaH=36.f,SeaDepth=12.f;
 constexpr float IslandHigh=19.6f;                         // the lawn of the island above calm water
 // The fine zone around the boat. It must divide the tile evenly.
 constexpr float ZoneL=32.f,ZoneH=32.f;
-// The patch of real surf around the island. It stands still in the axes of the island.
+// The patch of real water around the island. It stands still around it, along the axes of the sea.
 constexpr float PatchL=208.f,PatchH=32.f,PatchFloor=4.f;
 constexpr int SeaWaves=16;
 // The solver keeps the Dam Break units (gravity 375). One wall second advances
@@ -30,6 +30,7 @@ struct OarBlade {float3 at{},impulse{};float reach=0,stir=0,drip=0;float3 along{
 struct SeaFloor {
     const float* map=nullptr;int n=0;float texel=4.f;     // heights on the card, none: down to the seabed
     float x=0,z=0,cap=1e9f,high=-1e9f;                    // stay below cap around x,z. high: no point is higher
+    float ox=0,oz=0;                                      // from the tile to the map, zero if the map is the tile
 };
 #if defined(__CUDACC__) || defined(SEA_CPU)
 __device__ inline float floorAt(const SeaFloor& f,float x,float z){
@@ -37,7 +38,7 @@ __device__ inline float floorAt(const SeaFloor& f,float x,float z){
     float dx=x-f.x,dz=z-f.z;
     dx-=SeaL*rintf(dx*(1.f/SeaL));dz-=SeaL*rintf(dz*(1.f/SeaL));
     const float cap=f.cap+.8f*fmaxf(0.f,sqrtf(dx*dx+dz*dz)-9.f);
-    x=x*(1.f/f.texel)-.5f;z=z*(1.f/f.texel)-.5f;
+    x=(x+f.ox)*(1.f/f.texel)-.5f;z=(z+f.oz)*(1.f/f.texel)-.5f;
     float fx=floorf(x),fz=floorf(z);
     int i=int(fx)%f.n,j=int(fz)%f.n;if(i<0)i+=f.n;if(j<0)j+=f.n;
     const int i1=i+1==f.n?0:i+1,j1=j+1==f.n?0:j+1;
@@ -81,7 +82,9 @@ struct Sea {
     float top=0;                 // set before a step: highest drawn water, 0 unknown
     float keel=1e9f;             // fine zone only: the floor stays below this near the boat
     SeaFloor floor{};            // fine zone only: as the last step used it
-    RockField rock{};            // patch at the island only
+    RockField rock{};            // patch at the island, and the fine zone while it is in there
+    bool ashore=false;           // fine zone only: its water comes from the patch at the island
+    float3 world{},shift{};      // fine zone only: its middle in the world, and from the tile to the patch
     Patch patch{};
     void* impl=nullptr;
 };
@@ -93,11 +96,13 @@ void seaReset(Sea& s,float storm);
 void seaStep(Sea& s,float wallSeconds,const Sea* zone=nullptr);
 void seaBlades(Sea& s,const OarBlade* two);
 void zoneCreate(Sea& s,int R);
-void zoneStep(Sea& s,const Sea& sea,const SeaVolume& surface,float3 centre,float wallSeconds);
+// host: the sea, or the patch at the island. shift: from the tile to coordinates of the host.
+void zoneStep(Sea& s,const Sea& host,const SeaVolume& surface,float3 centre,float wallSeconds,float3 shift=float3{0,0,0});
 // The patch of real surf at the island. rock: PatchL wide, PatchH high, see rock.h.
 struct RockGrid;
 void patchCreate(Sea& s,int R,const RockGrid& rock);
-void patchStep(Sea& s,const Sea& sea,const SeaVolume& surface,const Patch& where,float wallSeconds);
+// zone: the fine water around the boat, if it is in here. May be null.
+void patchStep(Sea& s,const Sea& sea,const SeaVolume& surface,const Patch& where,float wallSeconds,const Sea* zone=nullptr);
 // Places the hull for the next step. distance is only read the first time.
 void seaHull(Sea& s,const Hull& h,const float* distance);
 void seaStorm(Sea& s,float storm);   // new target, the sea takes a while to follow

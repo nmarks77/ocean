@@ -1,6 +1,7 @@
 #pragma once
 #include "sea.h"
 #include "mesh.h"
+#include "rock.h"
 #include <algorithm>
 #include <cmath>
 // The rowboat as a rigid body. Works in solver units: water weighs 1 per cubic
@@ -13,6 +14,7 @@ struct Oar {
     float swingRate=0,dipRate=0,load=0;
     float3 dir{},face{},blade{};                     // world: along the oar, blade normal, blade centre offset from the boat's centre
     float under=0,wetness=0;                         // share of the blade under water, water still on it
+    float ship=0;                                    // pulled in, along the side of the boat
 };
 struct Boat {
     static constexpr float BladeAt=5.7f,Newton=38.26f/16.02f;
@@ -38,6 +40,7 @@ struct Boat {
         // Seen from the bow direction, port is towards -Z.
         oar[0].side=-1;oar[0].pin=l?*l:make_float3(-3.16f,3.2f,-2.67f);
         oar[1].side=1;oar[1].pin=r?*r:make_float3(-3.16f,3.2f,2.67f);
+        outline(m);
     }
     void axes(float3& a,float3& b,float3& c)const{
         float X=q[0],Y=q[1],Z=q[2],W=q[3];
@@ -96,23 +99,26 @@ struct Boat {
     }
     static float3 cross(float3 a,float3 b){return make_float3(a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x);}
     float3 out(float3 p)const{float3 a,b,c;axes(a,b,c);return add(add(mul(a,p.x),mul(b,p.y)),mul(c,p.z));}
-    // Rowing. ahead and turn run from -1 to 1. Turning rows harder on one side.
-    void row(float ahead,float turn){
+    // Rowing. ahead and turn run from -1 to 1. Turning rows harder on one side. might: how hard he pulls.
+    static constexpr float Steady=2.f,Hard=3.2f;
+    float might=Steady;
+    void row(float ahead,float turn,bool hard=false){
+        might+=((hard?Hard:Steady)-might)*.2f;
         oar[0].want=std::clamp(ahead+turn,-1.f,1.f);     // the port oar pushes the bow to starboard
         oar[1].want=std::clamp(ahead-turn,-1.f,1.f);
     }
     // As far as his arms and back go: blades towards the bow, towards the stern,
     // and the share of the stroke that pulls.
-    static constexpr float Drive=.45f,Front=.60f,Back=-.48f;
+    static constexpr float Drive=.45f,Front=.60f,Back=-.48f,Shipped=-1.38f;
     // Both oars through dt solver seconds of their stroke. One back moves two
     // oars, so while both are at work they keep time.
     void beat(float dt){
         const float wall=dt/TimeScale;
         float pace[2];bool busy[2];
         for(int k=0;k<2;k++){
-            Oar& o=oar[k];busy[k]=std::fabs(o.want)>.05f;
+            Oar& o=oar[k];busy[k]=std::fabs(o.want)>.05f&&o.ship<.3f;
             // A loaded blade slows the stroke down, as it does your back.
-            pace[k]=(o.phase<Drive?1.f/(1.f+o.load*.55f):1.f)/1.55f;
+            pace[k]=(o.phase<Drive?1.f/(1.f+o.load*.55f):1.f)*(.8f+.2f*might)/1.55f;
         }
         const bool both=busy[0]&&busy[1],against=both&&oar[0].want*oar[1].want<0;
         if(both){
@@ -129,7 +135,7 @@ struct Boat {
     // Move an oar through its stroke for dt solver seconds. level: water height at its blade.
     void stroke(Oar& o,float level,float dt){
         const float wall=dt/TimeScale;
-        const bool busy=std::fabs(o.want)>.05f;
+        const bool busy=std::fabs(o.want)>.05f&&o.ship<.3f;
         float s0=o.swing,d0=o.dip,target=0,lift=1.5f;
         o.ease+=((busy?1.f:0.f)-o.ease)*(1-std::exp(-wall*4.f));
         bool pull=false;
@@ -140,6 +146,7 @@ struct Boat {
             if(o.want<0)target=Front+Back-target;            // pushing: the same way round, backwards
             target=.5f*(Front+Back)+(target-.5f*(Front+Back))*o.part;
         }
+        if(o.ship>0){const float t=o.ship*o.ship*(3-2*o.ship);target+=(Shipped-target)*t;lift+=(1.35f-lift)*t;}
         o.swing+=(target-o.swing)*(1-std::exp(-wall*(busy?26.f:5.f)));
         // Reach for the water wherever the boat has put the oarlock.
         float3 a,b,c;axes(a,b,c);
@@ -170,8 +177,8 @@ struct Boat {
         float3 own=add(mul(along,o.swingRate*BladeAt*std::cos(o.dip)),mul(upper,-o.dipRate*BladeAt));
         float3 u=add(add(v,cross(w,add(pin,arm))),own);
         float3 rel=make_float3(u.x-felt[0],u.y-felt[1],u.z-felt[2]);
-        float vn=dot(rel,o.face),f=-.5f*1.9f*1.32f*std::fabs(vn)*vn*o.under;
-        const float most=330.f*Newton;
+        float vn=dot(rel,o.face),f=-.5f*1.9f*1.32f*might*std::fabs(vn)*vn*o.under;
+        const float most=330.f*might*Newton;
         o.load=std::fabs(f)/most;f=std::clamp(f,-most,most);
         // A light blade cannot be thrown back harder than it came in.
         f=std::clamp(f,-std::fabs(vn)*mass*.30f/dt,std::fabs(vn)*mass*.30f/dt);
@@ -183,23 +190,40 @@ struct Boat {
         give.stir=std::min(1.f,o.load*1.2f)*(o.under>.05f?1.f:0.f);
         return J;
     }
+    // The water at the island. x, z: where its corner lies in the world.
+    struct Shoal {Sea* water=nullptr;Patch where{};SeaVolume vol{};double x=0,z=0;bool carries=false;};
     // One frame of sea, fine zone and boat. level(x,z) is the drawn water height.
-    template<class Level> void step(Sea& sea,Sea* zone,const SeaVolume& vol,float wall,Level level){
+    // Close to the island the water there carries the boat instead of the open sea.
+    template<class Level> void step(Sea& sea,Sea* zone,const SeaVolume& vol,float wall,Level level,const Shoal* shoal=nullptr){
         sea.top=vol.data?vol.peak:0.f;
-        if(!ready){seaStep(sea,wall);return;}
+        Sea* shallow=shoal?shoal->water:nullptr;
+        const bool ashore=shallow&&shoal->carries&&shallow->faces&&shoal->vol.data&&!shallow->fresh;
+        Sea& host=ashore?*shallow:sea;const SeaVolume& drawn=ashore?shoal->vol:vol;
+        const double ox=ashore?shoal->x:0,oz=ashore?shoal->z:0;
+        const float* d=shape.d.data();
+        const OarBlade none[2]={};
+        // Both waters know the hull, but only one of them feels it.
+        auto place=[&]{
+            Hull h=hull();h.on=0;
+            if(shallow)seaHull(*shallow,h,d);
+            if(ashore)seaHull(sea,h,d);
+            h.on=ready;if(ashore){h.c.x=float(x-ox);h.c.z=float(z-oz);}
+            seaHull(host,h,d);
+        };
+        auto shallows=[&](const Sea* fine){if(shallow)patchStep(*shallow,sea,vol,shoal->where,wall,ashore?fine:nullptr);};
+        if(!ready){seaStep(sea,wall);shallows(nullptr);return;}
         const float whole=wall*TimeScale;
         const bool fine=zone&&zone->impl&&vol.data;
-        const float* d=shape.d.data();
         if(!fine){
             OarBlade give[2];float3 J[2];beat(whole);
-            for(int k=0;k<2;k++){stroke(oar[k],level(x+oar[k].blade.x,z+oar[k].blade.z),whole);J[k]=pullOn(oar[k],sea.felt+5*k,whole,give[k]);}
-            move(whole);seaHull(sea,hull(),d);seaBlades(sea,give);seaStep(sea,wall);
-            settle(sea.push,J,whole);return;
+            for(int k=0;k<2;k++){stroke(oar[k],level(x+oar[k].blade.x,z+oar[k].blade.z),whole);J[k]=pullOn(oar[k],host.felt+5*k,whole,give[k]);give[k].at.x-=float(ox);give[k].at.z-=float(oz);}
+            move(whole);place();if(shallow)seaBlades(*shallow,none);seaBlades(sea,none);seaBlades(host,give);seaStep(sea,wall);shallows(nullptr);
+            settle(host.push,J,whole);return;
         }
         // The sea first, with the hull where it is about to be.
-        {const double X=x,Y=y,Z=z;float Q[4]={q[0],q[1],q[2],q[3]};move(whole);seaHull(sea,hull(),d);x=X;y=Y;z=Z;for(int i=0;i<4;i++)q[i]=Q[i];}
-        const OarBlade none[2]={};seaBlades(sea,none);
-        seaStep(sea,wall,zone);
+        {const double X=x,Y=y,Z=z;float Q[4]={q[0],q[1],q[2],q[3]};move(whole);place();x=X;y=Y;z=Z;for(int i=0;i<4;i++)q[i]=Q[i];}
+        seaBlades(sea,none);if(shallow)seaBlades(*shallow,none);
+        seaStep(sea,wall,ashore?nullptr:zone);shallows(zone);
         constexpr int Parts=2;
         const float dt=whole/Parts;
         for(int n=0;n<Parts;n++){
@@ -209,10 +233,101 @@ struct Boat {
             // Look a little astern, where the wake is.
             float3 a,b,c;axes(a,b,c);float l=std::sqrt(a.x*a.x+a.z*a.z)+1e-3f;
             trail=add(trail,mul(add(make_float3(-a.x/l*2.6f,0,-a.z/l*2.6f),mul(trail,-1.f)),1-std::exp(-dt*3.f)));
-            double cx=x+trail.x,cz=z+trail.z;
-            zoneStep(*zone,sea,vol,make_float3(float(cx-SeaL*std::floor(cx/SeaL)),0,float(cz-SeaL*std::floor(cz/SeaL))),wall/Parts);
+            const double cx=x+trail.x,cz=z+trail.z,tx=cx-SeaL*std::floor(cx/SeaL),tz=cz-SeaL*std::floor(cz/SeaL);
+            zone->world=make_float3(float(cx),0,float(cz));
+            zoneStep(*zone,host,drawn,make_float3(float(tx),0,float(tz)),wall/Parts,ashore?make_float3(float(cx-ox-tx),0,float(cz-oz-tz)):make_float3(0,0,0));
             settle(zone->push,J,dt);
         }
+    }
+    // Wood on rock. A few hundred points all over the planks look up how far the stone is.
+    std::vector<float3> skin;
+    float scrape=0;                                  // how hard it rubs or knocks, for later
+    void outline(const MeshModel& m){
+        // One point of the hull per small cube is enough.
+        struct Spot{int x,y,z;float3 p;};std::vector<Spot> all;
+        for(size_t i=0;i+2<m.solid.size();i+=3){
+            const float3 a=m.solid[i],e=add(m.solid[i+1],mul(a,-1.f)),f=add(m.solid[i+2],mul(a,-1.f)),g=add(e,mul(f,-1.f));
+            const int parts=1+int(std::sqrt(std::max({dot(e,e),dot(f,f),dot(g,g)}))/.7f);
+            for(int j=0;j<=parts;j++)for(int k=0;k<=parts-j;k++){
+                const float3 p=add(a,add(mul(e,float(j)/parts),mul(f,float(k)/parts)));
+                all.push_back({int(std::floor(p.x)),int(std::floor(p.y)),int(std::floor(p.z)),p});
+            }
+        }
+        std::sort(all.begin(),all.end(),[](const Spot& a,const Spot& b){return a.x!=b.x?a.x<b.x:a.y!=b.y?a.y<b.y:a.z<b.z;});
+        skin.clear();
+        for(size_t i=0;i<all.size();i++)if(!i||all[i].x!=all[i-1].x||all[i].y!=all[i-1].y||all[i].z!=all[i-1].z)skin.push_back(add(all[i].p,mul(com,-1.f)));
+    }
+    // X, Z: corner of the grid in the world.
+    void touch(const RockGrid& rock,double X,double Z,float wall){
+        scrape*=std::exp(-wall*4.f);
+        if(rock.d.empty()||skin.empty())return;
+        const float rx=float(x-X),rz=float(z-Z),wide=14.f;
+        if(rx<-wide||rz<-wide||rx>PatchL+wide||rz>PatchL+wide||rock.at(rx,float(y),rz)>wide)return;
+        constexpr float Gap=.22f;                    // half a hand of water stays between them
+        float3 A[3];axes(A[0],A[1],A[2]);
+        const float J[3]={inertia.x,inertia.y,inertia.z};
+        auto turn=[&](float3 t){float3 o=make_float3(0,0,0);for(int k=0;k<3;k++)o=add(o,mul(A[k],dot(t,A[k])/J[k]));return o;};
+        struct Hit{float3 r,n;float deep,pushed;};std::vector<Hit> hits;
+        for(const float3& p:skin){
+            const float3 r=out(p);const float px=rx+r.x,py=float(y)+r.y,pz=rz+r.z;
+            if(py<PatchFloor+1.f||py>PatchH-1.f)continue;
+            const float d=rock.at(px,py,pz);
+            if(d>=Gap)continue;
+            constexpr float e=.6f;
+            float3 n=make_float3(rock.at(px+e,py,pz)-rock.at(px-e,py,pz),rock.at(px,py+e,pz)-rock.at(px,py-e,pz),rock.at(px,py,pz+e)-rock.at(px,py,pz-e));
+            const float l=std::sqrt(dot(n,n));if(l<1e-4f)continue;
+            hits.push_back({r,mul(n,1.f/l),Gap-d,0.f});
+        }
+        if(hits.empty())return;
+        // The deepest ones stand for the rest.
+        std::sort(hits.begin(),hits.end(),[](const Hit& a,const Hit& b){return a.deep>b.deep;});
+        if(hits.size()>24)hits.resize(24);
+        auto speed=[&](float3 r){return add(v,cross(w,r));};
+        auto kick=[&](float3 r,float3 I){v=add(v,mul(I,1.f/mass));w=add(w,turn(cross(r,I)));};
+        auto ease=[&](float3 r,float3 n){const float3 c=cross(turn(cross(r,n)),r);return 1.f/(1.f/mass+dot(c,n));};
+        float most=0;
+        for(int pass=0;pass<8;pass++)for(Hit& h:hits){
+            const float vn=dot(speed(h.r),h.n),m=ease(h.r,h.n);
+            const float want=pass==0&&vn<-6.f?-.12f*vn:0.f;           // wood gives, it hardly bounces
+            const float more=std::max(-h.pushed,(want-vn)*m);h.pushed+=more;most=std::max(most,std::fabs(more));
+            kick(h.r,mul(h.n,more));
+            float3 t=speed(h.r);t=add(t,mul(h.n,-dot(t,h.n)));
+            const float s=std::sqrt(dot(t,t));if(s<1e-3f)continue;
+            t=mul(t,1.f/s);kick(h.r,mul(t,-std::min(s*ease(h.r,t),.38f*std::max(0.f,more))));
+        }
+        scrape=std::max(scrape,std::min(1.f,most/(mass*9.f)));
+        // What is still inside is moved out, a part of it per step.
+        float3 shove=make_float3(0,0,0);
+        for(const Hit& h:hits){const float left=h.deep-.04f-dot(shove,h.n);if(left>0)shove=add(shove,mul(h.n,left));}
+        const float l=std::sqrt(dot(shove,shove)),part=l>1e-4f?std::min(.35f*l,1.2f)/l:0.f;
+        x+=shove.x*part;y+=shove.y*part;z+=shove.z*part;
+    }
+    // He pulls an oar in where there is no room for it, and both when the boat is tied up.
+    void tuck(const RockGrid& rock,double X,double Z,float wall,bool all){
+        float3 a,b,c;axes(a,b,c);
+        for(Oar& o:oar){
+            const float3 pin=out(add(o.pin,mul(com,-1.f)));bool full=all;
+            if(!all&&!rock.d.empty())for(int k=0;k<3&&!full;k++){
+                const float t=k==0?0.f:k==1?Front:Back;
+                const float3 p=add(pin,add(mul(c,o.side*(BladeAt+.8f)*std::cos(t)),mul(a,(BladeAt+.8f)*std::sin(t))));
+                const float px=float(x-X)+p.x,pz=float(z-Z)+p.z;
+                if(px>1&&pz>1&&px<PatchL-1&&pz<PatchL-1)full=rock.at(px,float(y)+p.y,pz)<(o.ship>.5f?1.7f:.7f);
+            }
+            o.ship=std::clamp(o.ship+(full?2.2f:-1.4f)*wall,0.f,1.f);
+        }
+    }
+    // Two lines to rings in the landing. x, z, yaw: where the boat should lie. They only
+    // pull, and give with the waves. hold rises from 0 while he ties them.
+    void moor(double X,double Z,float yaw,float hold,float wall){
+        const float dt=wall*TimeScale;
+        float3 a,b,c;axes(a,b,c);
+        const float3 want=make_float3(std::cos(yaw),0,std::sin(yaw));
+        const float ex=float(X-x),ez=float(Z-z),l=std::sqrt(ex*ex+ez*ez)+1e-4f;
+        const float pull=std::min(l,5.f)*12.f*hold,slow=1.f-std::exp(-4.f*hold*dt);
+        v.x+=ex/l*pull*dt-v.x*slow;v.z+=ez/l*pull*dt-v.z*slow;
+        // Turn about the upright until the bow points the right way.
+        const float al=std::sqrt(a.x*a.x+a.z*a.z)+1e-4f,off=std::atan2((a.z*want.x-a.x*want.z)/al,(a.x*want.x+a.z*want.z)/al);
+        w.y+=std::clamp(off,-1.f,1.f)*16.f*hold*dt-w.y*slow;
     }
     float3 trail{};
     void settle(const float* push,const float3* J,float dt){

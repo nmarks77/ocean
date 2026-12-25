@@ -23,6 +23,7 @@ struct SeaQuality {
 };
 struct SeaStatus {int w=0,h=0;bool neural=false;std::string problem;};
 struct MeshModel;struct SeaModels;         // models that live on the graphics card
+struct SeaLine {float3 a{},b{};float length=0;};      // a rope between two places
 struct SeaPose {bool on=false;float3 o{},ax{1,0,0},ay{0,1,0},az{0,0,1};};   // local to world
 struct SeaFrame {
     int w=0,h=0;
@@ -40,6 +41,7 @@ struct SeaFrame {
     const Sea* patch=nullptr; // real surf at the island
     const float* keeper=nullptr;   // the old man's bones, see keeper.h
     float3 lamp{};            // where the light is, if there is land
+    int lines=0;SeaLine line[2];   // how many ropes hold the boat, 0 or 2
     int still=0;              // pictures since anything last moved
 };
 struct SeaLook {              // small height maps read back for the camera
@@ -53,6 +55,8 @@ struct SeaView {
     bool tuned=false;         // Optimization on. Set before viewSurface and viewDraw
     int upset=0;              // how often the surf had to start again because its numbers went wrong
     float swell=0;            // how far the surf lifts the water at most right now
+    float blend=0;            // how much of the real water at the island shows, 0 to 1
+    SeaLook shoal;            // height maps of that water, from the corner of its patch
     void* impl=nullptr;
 };
 // Boat, lighthouse and rock. Any may be null.
@@ -63,8 +67,9 @@ void viewCreate(SeaView& v,int R);
 void viewSize(SeaView& v,int w,int h);
 void viewSurface(SeaView& v,const Sea& s,const Sea* zone=nullptr);
 // Moves the surf at the island on by dt seconds. Needs land, storm and look of the frame. Call it after viewSurface.
-// patch: real water around the island, or null.
-void viewShore(SeaView& v,const SeaFrame& f,float dt,Sea* patch=nullptr);
+// patch: real water around the island, or null. keep: false fades it out. Go on until blend is zero.
+void viewShore(SeaView& v,const SeaFrame& f,float dt,Sea* patch=nullptr,bool keep=true);
+SeaVolume viewShoal(const SeaView& v);         // the drawn water at the island, for the fine zone in there
 size_t viewPatchBytes(int R);     // what drawing that water takes
 SeaVolume viewVolume(const SeaView& v);        // what the fine zone is filled from
 // Colour goes to a device buffer of w*h RGBA8 pixels, top row first.

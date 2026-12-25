@@ -137,7 +137,8 @@ __global__ void shoreSpray(Shore q,int from,const float4* map,float dt){
     q.drop[i]=p;q.fly[i]=v;
 }
 // Drawn once, as soft points that spread while they fly.
-__global__ void splatShore(Shot s,Shore q,float3 o,float3 ax,float3 az,const float4* image,unsigned* sum){
+// boat: middle of the fine water in the patch, y is zero if there is none.
+__global__ void splatShore(Shot s,Shore q,float3 o,float3 ax,float3 az,float3 boat,const float4* image,unsigned* sum){
     const int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=q.drops)return;
     const float4 v=q.fly[i],p=q.drop[i];
@@ -155,8 +156,11 @@ __global__ void splatShore(Shot s,Shore q,float3 o,float3 ax,float3 az,const flo
     const float thrown=fmaxf(ramp(SeaDepth+3.f,SeaDepth+9.f,p.y),ramp(45.f,120.f,v.y));
     float r=(!q.real?.14f+.24f*p.w+.62f*age*(1.f-p.w):mist?.25f+.70f*p.w:(.013f+.036f*p.w*p.w*p.w)*(1.f+2.2f*thrown))*k;
     if(x<-20.f||y<-20.f||x>s.w+20.f||y>s.h+20.f)return;
+    // The fine water around the boat throws its own, and only that knows the planks.
+    const float free=boat.y>0.f?1.f-ramp(1.2f,3.4f,.5f*ZoneL-fmaxf(fabsf(a.x+s.eye.x-boat.x),fabsf(a.z+s.eye.z-boat.z))):1.f;
+    if(free<=0.f)return;
     const float dist=sqrtf(dot3(a,a));
-    float alpha=(q.real?__saturatef(v.w*3.f)*(mist?.16f*thrown:1.f):__saturatef(v.w*1.6f)*(.60f-.46f*__saturatef(age*.5f)*(1.f-p.w)))*airClear(s,s.eye.y,a.y/dist,dist);
+    float alpha=free*(q.real?q.power*__saturatef(v.w*3.f)*(mist?.16f*thrown:1.f):__saturatef(v.w*1.6f)*(.60f-.46f*__saturatef(age*.5f)*(1.f-p.w)))*airClear(s,s.eye.y,a.y/dist,dist);
     if(r<.8f){alpha*=1.6f*r*r;r=.8f;}else if(r>14.f){alpha*=14.f/r;r=14.f;}
     const int x0=int(floorf(x-r)),x1=int(floorf(x+r)),y0=int(floorf(y-r)),y1=int(floorf(y+r));
     for(int Y=max(0,y0);Y<=min(s.h-1,y1);Y++)for(int X=max(0,x0);X<=min(s.w-1,x1);X++){

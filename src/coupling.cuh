@@ -73,16 +73,22 @@ __global__ void hullEquations(Grid g,HullBox b,const float4* base,float2* coeff)
     if(h<=0.f)return;
     if(Y==1)f.y=0.f;
     if(Y==g.ny)hy=0.f;
+    // Rock beside the cell shuts the whole face, whatever the hull leaves open, and stands still.
+    float sx=1.f,sy=1.f,sz=1.f,tx=1.f,ty=1.f,tz=1.f;
+    if(g.room){
+        auto still=[&](int at,float& open,float& moves){if(g.room[at]<=0.f)open=moves=0.f;};
+        still(i-1,f.x,sx);still(i-g.row,f.y,sy);still(i-g.plane,f.z,sz);still(i+1,hx,tx);still(i+g.row,hy,ty);still(i+g.plane,hz,tz);
+    }
     float diag=f.x*face(h,phi(base[i-1]))+hx*face(h,phi(xp))+f.z*face(h,phi(base[i-g.plane]))+hz*face(h,phi(zp));
     if(Y>1)diag+=f.y*face(h,phi(base[i-g.row]));
     if(Y<g.ny)diag+=hy*face(h,phi(yp));
     if(diag<.05f)return;
     const Hull& u=g.hull;
     auto solid=[&](float dx,float dy,float dz){return hullmath::speed(u,armAt(g,b,x+dx,y+dy,z+dz));};
-    float rhs=f.x*a.x+(1.f-f.x)*solid(0,.5f,.5f).x-hx*xp.x-(1.f-hx)*solid(1,.5f,.5f).x
-             +f.z*a.z+(1.f-f.z)*solid(.5f,.5f,0).z-hz*zp.z-(1.f-hz)*solid(.5f,.5f,1).z;
-    if(Y>1)rhs+=f.y*a.y+(1.f-f.y)*solid(.5f,0,.5f).y;
-    if(Y<g.ny)rhs-=hy*yp.y+(1.f-hy)*solid(.5f,1,.5f).y;
+    float rhs=f.x*a.x+(1.f-f.x)*sx*solid(0,.5f,.5f).x-hx*xp.x-(1.f-hx)*tx*solid(1,.5f,.5f).x
+             +f.z*a.z+(1.f-f.z)*sz*solid(.5f,.5f,0).z-hz*zp.z-(1.f-hz)*tz*solid(.5f,.5f,1).z;
+    if(Y>1)rhs+=f.y*a.y+(1.f-f.y)*sy*solid(.5f,0,.5f).y;
+    if(Y<g.ny)rhs-=hy*yp.y+(1.f-hy)*ty*solid(.5f,1,.5f).y;
     rhs+=clip(a.w-8.6f,0.f,.8f)*2.f*f.w;
     b.eq[j]=make_float2(rhs,1.f/diag);
 }

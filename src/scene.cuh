@@ -11,8 +11,15 @@ struct SceneMesh {
     const unsigned* index;const float4* was;         // a body that bends: its corners, and where they were in the last picture
     bool on;
 };
+// The lines that hold the boat at the landing. Their ends move all the time, so they are
+// not a mesh: each is a slack curve, cut into short round sticks.
+constexpr int Ropes=2,RopeParts=12;
+constexpr float RopeThick=.062f;
+struct Rope {float3 a,b,a0,b0;float sag,sag0;};       // both ends and how far it hangs, now and in the last picture
+struct Mooring {int on;float4 ball;Rope line[Ropes];};
 struct Scene {
     SceneMesh m[SceneMeshes];                        // 0 is the boat
+    Mooring lines;                                   // hits on these count as mesh number SceneMeshes
     Hull hull;                                       // unwrapped, next to the camera
     static constexpr bool quick=false;
 };
@@ -79,6 +86,28 @@ DEV bool passes(const float4& s,float3 o,float3 d,float far){
     const float w=b*b-q;
     return b>0.f&&w>=0.f&&b-sqrtf(w)<=far;
 }
+DEV float3 along(const Rope& l,float t){
+    return make_float3(mixf(l.a.x,l.b.x,t),mixf(l.a.y,l.b.y,t)-4.f*l.sag*t*(1.f-t),mixf(l.a.z,l.b.z,t));
+}
+DEV bool traceLines(const Mooring& q,float3 o,float3 d,float t0,Hit& best){
+    if(!q.on||!passes(q.ball,o,d,best.t))return false;
+    // Start close by, for the sake of the digits.
+    const float skip=fmaxf(0.f,dot3(make_float3(q.ball.x,q.ball.y,q.ball.z)-o,d)-q.ball.w),r=RopeThick+.0004f*skip;
+    o=o+d*skip;
+    bool found=false;
+    for(int k=0;k<Ropes;k++){
+        float3 a=q.line[k].a;
+        for(int i=0;i<RopeParts;i++){
+            const float3 b=along(q.line[k],(i+1.f)/RopeParts),e=b-a,s=o-a;a=b;
+            const float ee=dot3(e,e),ed=dot3(e,d),es=dot3(e,s),A=ee-ed*ed,B=ee*dot3(d,s)-es*ed,C=ee*(dot3(s,s)-r*r)-es*es,h=B*B-A*C;
+            if(h<0.f||A<1e-6f*ee)continue;
+            const float t=(-B-sqrtf(h))/A,y=(es+t*ed)/ee;
+            if(y<-.02f||y>1.02f||t+skip<=t0||t+skip>=best.t)continue;
+            best.t=t+skip;best.u=(i+y)/RopeParts;best.v=0.f;best.id=unsigned(SceneMeshes+1)<<28|unsigned(k);found=true;
+        }
+    }
+    return found;
+}
 // All models in one loop, for programs where neighbouring rays go different ways:
 // a ray in the boat and one in the lighthouse still take their steps together.
 template<class S> DEV bool traceModels(const S& c,float3 from,float3 way,float t0,Hit& best){
@@ -88,8 +117,8 @@ template<class S> DEV bool traceModels(const S& c,float3 from,float3 way,float t
     int stack[44],top=0,n=-1,k=-1;
     float3 o=from,d=way,inv=way;
     const float4* node=nullptr;const MeshTri* tri=nullptr;
+    bool found=traceLines(c.lines,from,way,t0,best);
     auto load=[&](int i){MeshNode q;const float4 a=node[2*i],b=node[2*i+1];q.lo[0]=a.x;q.lo[1]=a.y;q.lo[2]=a.z;memcpy(&q.left,&a.w,4);q.hi[0]=b.x;q.hi[1]=b.y;q.hi[2]=b.z;memcpy(&q.count,&b.w,4);return q;};
-    bool found=false;
     int left=0,count=0;
     float at;
     for(;;){
@@ -143,7 +172,8 @@ template<class S> DEV bool traceModels(const S& c,float3 from,float3 way,float t
 }
 // Bits of mask choose meshes. best.t is the farthest distance of interest.
 template<bool any,class S> DEV bool traceScene(const S& c,float3 o,float3 d,float t0,Hit& best,int mask=(1<<SceneMeshes)-1){
-    bool found=false;
+    bool found=(mask&6)==6&&traceLines(c.lines,o,d,t0,best);
+    if(any&&found)return true;
     if constexpr(S::quick){
         if((mask&Aboard)&&!passes(c.group[0],o,d,best.t))mask&=~Aboard;
         if((mask&6)&&!passes(c.group[1],o,d,best.t))mask&=~6;
@@ -202,9 +232,25 @@ DEV float3 linearise(float4 c){
     auto g=[](float x){return x*(x*(x*.305306011f+.682171111f)+.012522878f);};
     return make_float3(g(c.x),g(c.y),g(c.z));
 }
+// Old hemp: three strands laid around each other.
+DEV Skin skinLine(const Mooring& c,const Hit& h,float3 p,float3 d,float width){
+    const Rope& l=c.line[h.id&1u];
+    const float3 mid=along(l,h.u),e=unit(along(l,h.u+.01f)-along(l,h.u-.01f)),x=l.b-l.a;
+    float3 n=p-mid;n=unit(n-e*dot3(n,e));
+    Skin k;
+    k.p=p;k.width=width;k.foam=0.f;k.tone=1.f;k.lens=1.f;k.varX=k.varZ=1e-4f;k.solid=SceneMeshes+1;
+    k.open=.85f;k.metal=0.f;k.glow=0.f;k.rough=.85f;
+    const float3 u=unit(make_float3(e.z,0.f,-e.x)),v=make_float3(e.y*u.z-e.z*u.y,e.z*u.x-e.x*u.z,e.x*u.y-e.y*u.x);
+    const float turn=3.f*atan2f(dot3(n,v),dot3(n,u))+h.u*sqrtf(dot3(x,x))*17.f,near=__saturatef(2.f-width*60.f);
+    k.paint=make_float3(.30f,.235f,.150f)*(1.f-near*(.32f-.32f*sinf(turn)));
+    k.broad=n;k.n=unit(n+e*(.55f*near*cosf(turn)));
+    if(dot3(k.n,d)>-.02f)k.n=unit(k.n-d*(dot3(k.n,d)+.06f));
+    return k;
+}
 // What a solid looks like where a ray met it. width is the size of a pixel there.
 template<class Waters> DEV Skin skinSolid(const Waters& f,const Shot& s,const Scene& c,const Hit& h,float3 p,float3 d,float width,bool primary){
     const int which=hitMesh(h),i=int(h.id&0xfffffffu);
+    if(which==SceneMeshes)return skinLine(c.lines,h,p,d,width);
     const SceneMesh& m=c.m[which];
     const MeshTri& t=m.tri[i];const MeshCorner& e=m.corner[i];const MeshMaterial& a=m.mat[t.mat];
     Skin k;
@@ -356,6 +402,10 @@ __global__ void openCorners(Scene c,int which,int mask,MeshCorner* out,int from,
 DEV float3 wasAt(const Scene& c,const Hit& h,float3 p){
     const int which=hitMesh(h);
     if(which!=0&&which<3)return p;                   // sky, water and land stand still here
+    if(which==SceneMeshes){
+        const Rope& l=c.lines.line[h.id&1u];
+        return p+(l.a0-l.a)*(1.f-h.u)+(l.b0-l.b)*h.u-make_float3(0.f,4.f*(l.sag0-l.sag)*h.u*(1.f-h.u),0.f);
+    }
     const SceneMesh& m=c.m[which];
     float3 r=p-m.o;
     r=make_float3(dot3(r,m.ax),dot3(r,m.ay),dot3(r,m.az));

@@ -1,10 +1,10 @@
 // The patch of real surf around the island. Included in sea.cu.
 //
-// It is the same solver as the sea, turned into the axes of the island, with rock in
-// it. Cells whose middle lies in rock are walls. They hold no water and no pressure,
-// and nothing flows through their faces. Around the outside the patch is drained and
-// poured full from the sea, like the fine water around the boat, and echoes that run
-// out are calmed before they get there.
+// It is the same solver as the sea, with rock in it. Cells whose middle lies in rock are
+// walls. They hold no water and no pressure, and nothing flows through their faces.
+// Around the outside the patch is drained and poured full from the sea, like the fine
+// water around the boat, and echoes that run out are calmed before they get there.
+// When the boat comes in, the patch carries it and feeds the fine water in the sea's place.
 constexpr float PatchFollow=13.f,RimLeave=6.8f;     // sqrt(gravity / depth)
 DEV float patchEdge(const Grid& g,float x,float z){return fminf(fminf(x,g.L-x),fminf(z,g.L-z));}
 // The same place in the sea.
@@ -66,6 +66,17 @@ __global__ void rockRoom(Grid g,float* room){
         all+=w;if(rockAt(g.rock,X+a*h,Y+b*h,Z+c*h)>.1f*g.unit)open+=w;
     }
     room[i]=fmaxf(.30f,open/all);
+}
+// The same for the fine zone, whose cells see other rock on every step. One look at the
+// distance has to do: what a flat wall that far away would leave of the cell.
+__global__ void stoneRoom(Grid g,float* room){
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=g.cells)return;
+    const int x=i%g.row,y=i/g.row%(g.ny+2),z=i/g.plane;
+    const float h=1.f/g.cell,d=stoneAt(g,(x-.5f)*h,(y-.5f)*h,(z-.5f)*h);
+    if(d<0.f){room[i]=0.f;return;}
+    const float t=1.f-__saturatef((d-.1f*g.unit)*g.cell);
+    room[i]=fmaxf(.30f,1.f-.5f*t*t);
 }
 __global__ void rockWeights(Grid g,float4* base){
     const int i=blockIdx.x*blockDim.x+threadIdx.x;

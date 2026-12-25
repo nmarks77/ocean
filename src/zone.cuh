@@ -7,13 +7,13 @@
 constexpr float RimPour=1.f,RimFollow=3.6f;
 DEV float edgeOf(float dx,float dz){return .5f*ZoneL-fmaxf(fabsf(dx),fabsf(dz));}
 // The same measure towards the floor, dx and dz from the middle of the zone.
-DEV float floorOf(const Link& l,float dx,float y,float dz){return l.floor.map?(y-floorAt(l.floor,l.c.x+dx,l.c.z+dz))*FloorSteep:1000.f;}
+DEV float floorOf(const Link& l,float dx,float y,float dz){return l.floor.map?(y-floorAt(l.floor,l.t.x+dx,l.t.z+dz))*FloorSteep:1000.f;}
 DEV float zoneEdge(const Grid& g,float4 p){
     float dx=nearest(p.x-g.link.c.x,ZoneL),dz=nearest(p.z-g.link.c.z,ZoneL);
     return fminf(edgeOf(dx,dz),floorOf(g.link,dx,p.y,dz));
 }
 // The same place in the other water.
-DEV float3 there(const Link& l,float dx,float y,float dz){return make_float3(around(l.c.x+dx,l.L),y,around(l.c.z+dz,l.L));}
+DEV float3 there(const Link& l,float dx,float y,float dz){return make_float3(around(l.c.x+dx+l.ox,l.L),y,around(l.c.z+dz+l.oz,l.L));}
 DEV float2 otherFace(const Link& l,int k,float3 p){
     float x=p.x*l.cell+(k==0?1.f:.5f),y=fminf(fmaxf(p.y*l.cell+(k==1?1.f:.5f),0.f),l.ny+.999f),z=p.z*l.cell+(k==2?1.f:.5f);
     int ix=int(x),iy=int(y),iz=int(z);
@@ -68,7 +68,8 @@ __global__ void zoneDrain(Grid g,float4* p,u32* spare,u32* count){
         // Every step replaces the water at the sides. On the floor only what sinks
         // below it goes, so that most markers keep their place in memory.
         const float dx=nearest(a.x-g.link.c.x,ZoneL),dz=nearest(a.z-g.link.c.z,ZoneL);
-        if(edgeOf(dx,dz)>=RimPour&&floorOf(g.link,dx,a.y,dz)>=0.f)return;
+        // Water that came along from the open sea into the rock at the island goes, too.
+        if(edgeOf(dx,dz)>=RimPour&&floorOf(g.link,dx,a.y,dz)>=0.f&&!(g.rock.d&&stoneAt(g,a.x,a.y,a.z)<-.3f))return;
         p[i].w=-1.f;
     }
     spare[atomicAdd(count,1u)]=u32(i);
@@ -81,6 +82,7 @@ template<class V> DEV void pourSite(const Grid& g,const float4* base,int x,int y
     float dx=nearest(a.x-l.c.x,ZoneL),dz=nearest(a.z-l.c.z,ZoneL);
     const float up=floorOf(l,dx,a.y,dz);
     if(up<0.f)return;
+    if(g.rock.d&&stoneAt(g,a.x,a.y,a.z)<.3f*g.unit)return;
     if(!all&&edgeOf(dx,dz)>=RimPour){
         // The floor: fill gaps in cells that lie fully above it. A full cell has 8.
         if(up>=RimPour)return;
@@ -162,18 +164,18 @@ __global__ void zoneFollow(Grid g,const float4* base,float2* pair){
     float3 o=there(l,dx,Y,dz);
     if(otherFill(l,o)<2.f)return;
     int i=x+g.row*y+g.plane*z;
+    if(g.room&&g.room[i]<=0.f)return;
     float2 &a=pair[i],&b=pair[i+g.cells],&c=pair[i+2*g.cells];
     a.y+=k*(otherFlow(l,0,there(l,dx-.5f*h,Y,dz))-a.x-a.y);
     if(y>1)b.y+=k*(otherFlow(l,1,there(l,dx,Y-.5f*h,dz))-b.x-b.y);
     c.y+=k*(otherFlow(l,2,there(l,dx,Y,dz-.5f*h))-c.x-c.y);
 }
 // The sea takes over the fine zone's motion, so wakes and splashes travel on.
-__global__ void zoneReturn(Grid g,const float4* base,float2* pair){
+__global__ void zoneReturn(Grid g,Link l,const float4* base,float2* pair){
     int x=blockIdx.x*blockDim.x+threadIdx.x+1,y=blockIdx.y*blockDim.y+threadIdx.y+1,z=blockIdx.z+1;
     if(x>g.nx||y>g.ny)return;
     const float h=1.f/g.cell;
     float X=(x-.5f)*h,Y=(y-.5f)*h,Z=(z-.5f)*h;
-    const Link& l=g.link;
     float dx=nearest(X-l.c.x,g.L),dz=nearest(Z-l.c.z,g.L),e=edgeOf(dx,dz);
     if(e>0.f)e=fminf(e,floorOf(l,dx,Y-.5f*h,dz));
     if(e<=RimFollow)return;
@@ -194,13 +196,12 @@ __global__ void zoneReturn(Grid g,const float4* base,float2* pair){
 }
 // Shared speeds alone let the two surfaces drift apart. Where the sea stands
 // higher than the fine zone it gets a gentle drain, where lower a gentle spring.
-__global__ void zoneLevel(Grid g,const float4* base,float2* coeff){
+__global__ void zoneLevel(Grid g,Link l,const float4* base,float2* coeff){
     int x=blockIdx.x*blockDim.x+threadIdx.x+1,y=blockIdx.y*blockDim.y+threadIdx.y+1,z=blockIdx.z+1;
     if(x>g.nx||y>g.ny)return;
     int j=packed(g,x,y,z);
     if(coeff[j].y==0.f)return;
     const float h=1.f/g.cell;
-    const Link& l=g.link;
     float dx=nearest((x-.5f)*h-l.c.x,g.L),dz=nearest((z-.5f)*h-l.c.z,g.L),e=edgeOf(dx,dz),Y=(y-.5f)*h;
     if(e>0.f)e=fminf(e,floorOf(l,dx,Y-1.5f*h,dz));
     if(e<=1.5f)return;

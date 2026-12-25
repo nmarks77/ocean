@@ -28,6 +28,8 @@ struct Link {
     float cell,L,ratio;                 // ratio turns its pressures into ours
     const ushort2* volume;int vr,vx,vy,vz;
     SeaFloor floor;                     // of the fine zone, whichever side looks
+    float ox,oz;                        // from c to coordinates of the other water
+    float3 t;                           // c in the tile
 };
 struct Grid {
     int R,n,cap,fx,fy,fz,nx,ny,nz;
@@ -39,10 +41,11 @@ struct Grid {
     Hull hull;
     float L,H;                          // repeat length and height
     Link link;                          // the other water: fine zone <-> open sea
+    Link boat;                          // patch at the island only: the fine zone in it
     OarBlade blade[2];
     int fine;                           // 1 in the fine zone around the boat, 2 in the patch at the island
     int rows;                           // rows of cells that can hold water, from the bottom
-    RockField rock;const float* room;Patch patch;   // the patch only
+    RockField rock;const float* room;Patch patch;   // rock: the patch, and the fine zone while it is in there
 };
 struct State {
     Grid g{};
@@ -156,6 +159,15 @@ __global__ void reserveTiles(int n,u32* counts,int2* ranges){
     int batches=(count+NT-1)/NT,base=atomicAdd(counts+n+1,u32(batches));
     for(int k=0;k<batches;k++)ranges[base+k]=make_int2(start+k*NT,start+min(count,(k+1)*NT));
 }
+// Distance to the rock. The fine zone knows the island by the place in the patch its cells stand for.
+DEV float stoneAt(const Grid& g,float x,float y,float z){
+    if(g.fine==1){
+        const Link& l=g.link;
+        auto near=[](float d){return d-ZoneL*rintf(d*(1.f/ZoneL));};
+        x=l.c.x+near(x-l.c.x)+l.ox;z=l.c.z+near(z-l.c.z)+l.oz;
+    }
+    return rockAt(g.rock,x,y,z);
+}
 // The patch at the island gets programs of its own, so the open sea does not have to ask
 // eight million times a step whether there is rock.
 struct RockyGrid:Grid{RockyGrid(const Grid& g):Grid(g){}};
@@ -164,10 +176,10 @@ template<> constexpr bool Rocky<RockyGrid> =true;
 // Keep markers out of the hull. Returns true if one was pushed.
 template<class G> DEV bool keepOut(const G& g,float4& p,float4& v,float margin,float bounce){
     if constexpr(Rocky<G>){
-        const float d=rockAt(g.rock,p.x,p.y,p.z);
+        const float d=stoneAt(g,p.x,p.y,p.z);
         if(d>=margin)return false;
         const float e=.5f;
-        float3 n=make_float3(rockAt(g.rock,p.x+e,p.y,p.z)-rockAt(g.rock,p.x-e,p.y,p.z),rockAt(g.rock,p.x,p.y+e,p.z)-rockAt(g.rock,p.x,p.y-e,p.z),rockAt(g.rock,p.x,p.y,p.z+e)-rockAt(g.rock,p.x,p.y,p.z-e));
+        float3 n=make_float3(stoneAt(g,p.x+e,p.y,p.z)-stoneAt(g,p.x-e,p.y,p.z),stoneAt(g,p.x,p.y+e,p.z)-stoneAt(g,p.x,p.y-e,p.z),stoneAt(g,p.x,p.y,p.z+e)-stoneAt(g,p.x,p.y,p.z-e));
         const float l=rsqrtf(n.x*n.x+n.y*n.y+n.z*n.z+1e-8f),push=fminf(margin-d,1.5f);n.x*=l;n.y*=l;n.z*=l;
         p=make_float4(p.x+n.x*push,p.y+n.y*push,p.z+n.z*push,p.w);
         float in=v.x*n.x+v.y*n.y+v.z*n.z;
@@ -690,12 +702,12 @@ static void advanceWater(Sea& f,float wall){
         check(cudaMemsetAsync(s->tileOffset,0,sizeof(u32)*(g.tiles+2)),"clear tiles");
         histogram<<<blocks(g.n),NT>>>(g,s->p,s->tileOffset);
         reserveTiles<<<blocks(g.tiles),NT>>>(g.tiles,s->tileOffset,s->ranges);
-        if(g.room)advance<true><<<blocks(g.n),NT>>>(RockyGrid(g),s->p,s->v4(),s->nextP,s->next4(),s->bins,s->tileOffset,jitter);
+        if(g.room){if(s->slim)advance<true><<<blocks(g.n),NT>>>(RockyGrid(g),s->p,s->v4(),s->nextP,s->next4(),s->bins,s->tileOffset,jitter);else advance<true><<<blocks(g.n),NT>>>(RockyGrid(g),s->p,s->v,s->nextP,s->nextV,s->bins,s->tileOffset,jitter);}
         else if(s->slim)advance<true><<<blocks(g.n),NT>>>(g,s->p,s->v4(),s->nextP,s->next4(),s->bins,s->tileOffset,jitter);
         else advance<true><<<blocks(g.n),NT>>>(g,s->p,s->v,s->nextP,s->nextV,s->bins,s->tileOffset,jitter);
         std::swap(s->p,s->nextP);std::swap(s->v,s->nextV);s->rangesReady=true;
     }else if(separate){
-        if(g.room)advance<false><<<blocks(g.n),NT>>>(RockyGrid(g),s->p,s->v4(),s->p,s->v4(),s->bins,s->tileOffset,jitter);
+        if(g.room){if(s->slim)advance<false><<<blocks(g.n),NT>>>(RockyGrid(g),s->p,s->v4(),s->p,s->v4(),s->bins,s->tileOffset,jitter);else advance<false><<<blocks(g.n),NT>>>(RockyGrid(g),s->p,s->v,s->p,s->v,s->bins,s->tileOffset,jitter);}
         else if(s->slim)advance<false><<<blocks(g.n),NT>>>(g,s->p,s->v4(),s->p,s->v4(),s->bins,s->tileOffset,jitter);
         else advance<false><<<blocks(g.n),NT>>>(g,s->p,s->v,s->p,s->v,s->bins,s->tileOffset,jitter);
     }
@@ -703,11 +715,11 @@ static void advanceWater(Sea& f,float wall){
     const int2* ranges=s->rangesReady?s->ranges:nullptr;
     const u32* batchCount=s->tileOffset+g.tiles+1;
     if(separate){
-        if(g.room)transfer<false><<<batches,NT>>>(RockyGrid(g),s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);
+        if(g.room){if(s->slim)transfer<false><<<batches,NT>>>(RockyGrid(g),s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);else transfer<false><<<batches,NT>>>(RockyGrid(g),s->p,s->v,s->nextP,s->nextV,s->bins,s->sum,jitter,ranges,batchCount);}
         else if(s->slim)transfer<false><<<batches,NT>>>(g,s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);
         else transfer<false><<<batches,NT>>>(g,s->p,s->v,s->nextP,s->nextV,s->bins,s->sum,jitter,ranges,batchCount);
     }else{
-        if(g.room)transfer<true><<<batches,NT>>>(RockyGrid(g),s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);
+        if(g.room){if(s->slim)transfer<true><<<batches,NT>>>(RockyGrid(g),s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);else transfer<true><<<batches,NT>>>(RockyGrid(g),s->p,s->v,s->nextP,s->nextV,s->bins,s->sum,jitter,ranges,batchCount);}
         else if(s->slim)transfer<true><<<batches,NT>>>(g,s->p,s->v4(),s->nextP,s->next4(),s->bins,s->sum,jitter,ranges,batchCount);
         else transfer<true><<<batches,NT>>>(g,s->p,s->v,s->nextP,s->nextV,s->bins,s->sum,jitter,ranges,batchCount);
         std::swap(s->v,s->nextV);
@@ -740,9 +752,11 @@ static void advanceWater(Sea& f,float wall){
     mark("sea   grid","fine  grid");
     const dim3 full((g.nx+31)/32,(g.rows+3)/4,g.nz);
     divergence<<<full,b>>>(g,s->base,s->pressure,s->coeff);
-    if(g.room){rockEquations<<<full,b>>>(g,s->base,s->coeff);patchPressure<<<full,b>>>(g,s->base,s->coeff,s->pressure);}
+    if(g.room)rockEquations<<<full,b>>>(g,s->base,s->coeff);
+    if(g.fine==2)patchPressure<<<full,b>>>(g,s->base,s->coeff,s->pressure);
     if(g.fine==1&&g.link.on)zonePressure<<<full,b>>>(g,s->base,s->coeff,s->pressure);
-    if(!g.fine&&g.link.on)zoneLevel<<<full,b>>>(g,s->base,s->coeff);
+    if(!g.fine&&g.link.on)zoneLevel<<<full,b>>>(g,g.link,s->base,s->coeff);
+    if(g.fine==2&&g.boat.on)zoneLevel<<<full,b>>>(g,g.boat,s->base,s->coeff);
     if(boat)hullEquations<<<cutBlocks,NT>>>(g,box,s->base,s->coeff);
     solvePressure(g,s->base,s->coeff,s->pressure,s->coarse,boat?&box:nullptr);
     mark("sea   pressure","fine  pressure");
@@ -750,11 +764,14 @@ static void advanceWater(Sea& f,float wall){
     project<<<dim3((g.nx+31)/32,g.rows<g.ny?g.rows/4:(g.ny+5)/4,g.nz),b>>>(g,s->base,s->pressure,pair);
     if(g.rows<g.ny)check(cudaMemset2DAsync(pair+size_t(g.row)*g.rows,size_t(g.plane)*sizeof(float2),0,size_t(g.row)*(g.ny+2-g.rows)*sizeof(float2),size_t(g.nz+2)*3),"clear the air");
     // The forcing changes slowly. Apply four steps' worth at once.
-    if(g.room){rockFaces<<<full,b>>>(g,pair);
+    if(g.fine==2){
+        if(g.boat.on)zoneReturn<<<full,b>>>(g,g.boat,s->base,pair);
+        rockFaces<<<full,b>>>(g,pair);
         const int area=g.row*(g.nz+2);float* high=s->swell;
         patchLevels<<<blocks(area),NT>>>(g,s->base,high);patchEven<<<blocks(area),NT>>>(g,high,high+area);
         patchSteer<<<full,b>>>(g,s->base,high+area,pair);}
-    else if(g.link.on){if(g.fine)zoneFollow<<<full,b>>>(g,s->base,pair);else zoneReturn<<<full,b>>>(g,s->base,pair);}
+    else if(g.link.on){if(g.fine)zoneFollow<<<full,b>>>(g,s->base,pair);else zoneReturn<<<full,b>>>(g,g.link,s->base,pair);}
+    if(g.room&&g.fine==1)rockFaces<<<full,b>>>(g,pair);
     stirWater(*s,pair);
     if(step%4==0&&!g.room)windWaves<<<full,b>>>(g,f.waves,s->base,pair,1.f-std::exp(-(g.fine?5.f:1.7f)*4.f*g.dt));
     if(boat){hullPush<<<cutBlocks,NT>>>(g,box,s->pressure);hullFaces<<<cutBlocks,NT>>>(g,box,pair);}
@@ -781,7 +798,7 @@ static Link linkTo(const Sea& other,float3 centre,float ratio){
     Link l{};
     l.on=other.faces!=nullptr;l.c=centre;l.pair=other.faces;l.base=other.base;l.pressure=other.pressure;
     l.nx=o.nx;l.ny=o.ny;l.nz=o.nz;l.row=o.row;l.plane=o.plane;l.cells=o.cells;l.halfRow=o.halfRow;l.halfPlane=o.halfPlane;l.colorSize=o.colorSize;
-    l.cell=o.cell;l.L=o.L;l.ratio=ratio;
+    l.cell=o.cell;l.L=o.L;l.ratio=ratio;l.t=centre;
     return l;
 }
 void seaStep(Sea& f,float wall,const Sea* zone){
@@ -792,15 +809,22 @@ void seaStep(Sea& f,float wall,const Sea* zone){
     advanceWater(f,wall);
 }
 // One part of a frame of the fine zone. The sea has already taken its step.
-void zoneStep(Sea& f,const Sea& sea,const SeaVolume& vol,float3 centre,float wall){
+void zoneStep(Sea& f,const Sea& sea,const SeaVolume& vol,float3 centre,float wall,float3 shift){
     auto* s=static_cast<State*>(f.impl);Grid& g=s->g;
     f.centre=centre;f.waves=sea.waves;
     // Pressures are stored as velocity change per cell and per step.
     const Grid& o=static_cast<const State*>(sea.impl)->g;
     g.link=linkTo(sea,centre,(g.cell/o.cell)*(wall*TimeScale/fmaxf(o.dt,1e-6f)));
+    g.link.ox=shift.x;g.link.oz=shift.z;f.shift=shift;f.ashore=sea.rock.d!=nullptr;
+    // In the patch at the island there is rock, and it moves through the cells as the boat goes.
+    g.rock=f.rock=sea.rock;g.room=nullptr;
+    if(g.rock.d){
+        if(!s->room)alloc(*s,s->room,g.cells,"rock");
+        stoneRoom<<<blocks(g.cells),NT>>>(g,s->room);g.room=s->room;
+    }
     f.floor=SeaFloor{};
     if(f.tuned){const auto by=[](float hull,float mid){float d=hull-mid;return mid+d-ZoneL*std::rint(d/ZoneL);};   // the zone only knows the hull within its own tile
-        f.floor=vol.floor;f.floor.x=by(g.hull.c.x,centre.x);f.floor.z=by(g.hull.c.z,centre.z);f.floor.cap=f.keel;f.top=vol.peak;}
+        f.floor=vol.floor;f.floor.x=by(g.hull.c.x,centre.x);f.floor.z=by(g.hull.c.z,centre.z);f.floor.cap=f.keel;f.floor.ox=shift.x;f.floor.oz=shift.z;f.top=vol.peak;}
     g.link.floor=f.floor;
     g.link.volume=vol.data;g.link.vr=vol.vr;g.link.vx=vol.nx;g.link.vy=vol.ny;g.link.vz=vol.nz;
     if(!g.link.on||!vol.data)return;
@@ -848,13 +872,20 @@ void patchCreate(Sea& f,int R,const RockGrid& rock){
         f.fresh=true;
     }catch(...){seaDestroy(f);throw;}
 }
-void patchStep(Sea& f,const Sea& sea,const SeaVolume& vol,const Patch& where,float wall){
+void patchStep(Sea& f,const Sea& sea,const SeaVolume& vol,const Patch& where,float wall,const Sea* zone){
     auto* s=static_cast<State*>(f.impl);Grid& g=s->g;
     f.waves=sea.waves;f.patch=g.patch=where;
     const Grid& o=static_cast<const State*>(sea.impl)->g;
     g.link=linkTo(sea,where.o,(g.cell/o.cell)*(wall*TimeScale/fmaxf(o.dt,1e-6f)));
     g.link.volume=vol.data;g.link.vr=vol.vr;g.link.vx=vol.nx;g.link.vy=vol.ny;g.link.vz=vol.nz;
     if(!g.link.on||!vol.data)return;
+    g.boat=Link{};
+    if(zone&&zone->impl&&zone->faces&&!zone->fresh){
+        // The middle of the fine water, in here and in its own small tile.
+        const float3 c=make_float3(zone->centre.x+zone->shift.x,0.f,zone->centre.z+zone->shift.z);
+        g.boat=linkTo(*zone,c,0.f);g.boat.floor=zone->floor;g.boat.t=zone->centre;
+        g.boat.ox=zone->centre.x-ZoneL*std::floor(zone->centre.x/ZoneL)-c.x;g.boat.oz=zone->centre.z-ZoneL*std::floor(zone->centre.z/ZoneL)-c.z;
+    }
     const bool all=f.fresh;f.tuned=true;
     if(all){s->slim=true;g.n=0;s->rangesReady=false;check(cudaMemsetAsync(s->pressure,0,sizeof(float)*2*g.colorSize),"clear pressure");check(cudaMemsetAsync(s->foamV,0,sizeof(float4)*g.cap),"clear spray");}
     check(cudaMemsetAsync(s->seed,0,4*sizeof(u32)),"clear marker cursor");
