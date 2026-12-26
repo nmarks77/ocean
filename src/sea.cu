@@ -55,6 +55,7 @@ struct State {
     float4 *p=nullptr,*v=nullptr,*nextP=nullptr,*nextV=nullptr,*foamP=nullptr,*foamV=nullptr;
     int2 *ranges=nullptr;
     u32 *bins=nullptr,*tileOffset=nullptr,*births=nullptr;
+    float2* heard=nullptr;bool hears=false;         // noise per square since somebody last asked
     float *sum=nullptr;                 // 7 channels while splatting, then 3 float2 faces
     float4 *base=nullptr;
     float2 *coeff=nullptr;
@@ -69,7 +70,7 @@ struct State {
     ushort4* v4()const{return reinterpret_cast<ushort4*>(v);}
     ushort4* next4()const{return reinterpret_cast<ushort4*>(nextV);}
     ~State()noexcept{
-        void* all[]={p,v,nextP,nextV,foamP,foamV,ranges,bins,tileOffset,births,sum,base,coeff,pressure,coarse,cut,cutEq,cutForce,sdf,blade,spare,seed,stone,room,swell};
+        void* all[]={p,v,nextP,nextV,foamP,foamV,ranges,bins,tileOffset,births,sum,base,coeff,pressure,coarse,cut,cutEq,cutForce,sdf,blade,spare,seed,stone,room,swell,heard};
         for(void* a:all)if(a)cudaFree(a);
     }
 };
@@ -198,6 +199,14 @@ template<class G> DEV bool keepOut(const G& g,float4& p,float4& v,float margin,f
     float in=(v.x-u.x)*n.x+(v.y-u.y)*n.y+(v.z-u.z)*n.z;
     if(in<0.f){in*=1.f+bounce;v.x-=in*n.x;v.y-=in*n.y;v.z-=in*n.z;}
     return true;
+}
+// The water takes the boat for closed at the rail. A drop that comes down there has fallen into the boat, and is gone.
+template<class G> DEV bool fellIn(const G& g,const float4& p){
+    const Hull& h=g.hull;if(!h.on)return false;
+    float3 r=make_float3(nearest(p.x-h.c.x,g.L),p.y-h.c.y,nearest(p.z-h.c.z,g.L));
+    if(hullmath::dot(r,r)>h.radius*h.radius)return false;
+    const float3 q=hullmath::toLocal(h,r);
+    return hullmath::local(h,q)<.12f&&hullmath::local(h,make_float3(q.x,q.y-1.1f,q.z))<-.45f;
 }
 template<class G> DEV void moveMarker(const G& g,float4& p,float4& v){
     if(p.y<1.2f*g.unit){v.x*=g.floorDrag;v.z*=g.floorDrag;}
@@ -457,7 +466,7 @@ __global__ void moveSpray(G g,float4* foamP,float4* foamV,const float2* pair,con
     }
     p.x+=v.x*g.dt;p.y+=v.y*g.dt;p.z+=v.z*g.dt;
     if(g.fine&&(g.fine==2?patchEdge(g,p.x,p.z):zoneEdge(g,p))<.6f){foamV[i].w=0.f;return;}
-    keepOut(g,p,v,.05f,.25f);
+    if(keepOut(g,p,v,.05f,.25f)&&fellIn(g,p)){foamV[i].w=0.f;return;}
     if(p.y<g.low||p.y>g.H-g.low)v.y*=-.24f;
     foamP[i]=inside(g,p);foamV[i]=v;
 }
@@ -471,6 +480,19 @@ __global__ void dripBlades(Grid g,float4* foamP,float4* foamV,u32* births){
     float t=(rand01(seed+1u)-.45f)*2.4f;
     foamP[idx]=inside(g,make_float4(o.at.x+o.along.x*t,o.at.y+o.along.y*t-.18f,o.at.z+o.along.z*t,.4f+.6f*rand01(seed+2u)));
     foamV[idx]=make_float4(o.speed.x+3.f*(rand01(seed+3u)-.5f),o.speed.y,o.speed.z+3.f*(rand01(seed+4u)-.5f),.7f);
+}
+// New drops of this step, for the ears. A big breaker makes more than it takes: then every
+// so many-th stands for the ones between.
+constexpr u32 HearMost=32768;
+__global__ void hearSpray(Grid g,const float4* foamP,const float4* foamV,const u32* births,int n,float2* squares){
+    const u32 i=blockIdx.x*blockDim.x+threadIdx.x,all=min(births[0],u32(g.cap)),each=all/HearMost+1u,k=i*each;
+    if(k>=all)return;
+    const u32 j=(births[1]+k)%u32(g.cap);
+    const float4 p=foamP[j],v=foamV[j];
+    if(!(v.w>0.f))return;
+    const int x=min(n-1,max(0,int(p.x*(1.f/HearCell)))),z=min(n-1,max(0,int(p.z*(1.f/HearCell))));
+    atomicAdd(&squares[x+n*z].x,float(each));
+    atomicAdd(&squares[x+n*z].y,.5f*(v.x*v.x+v.y*v.y+v.z*v.z)*each);
 }
 __global__ void beginSpray(u32* births,u32 cap){
     births[1]=(births[1]+min(cap,births[0]))%cap;
@@ -784,6 +806,11 @@ static void advanceWater(Sea& f,float wall){
     mark("sea   spray","fine  spray");
     if(s->slim)updateWater<<<blocks(g.n),NT>>>(g,s->p,s->v4(),pair,s->base,s->foamP,s->foamV,s->births);
     else updateWater<<<blocks(g.n),NT>>>(g,s->p,s->v,pair,s->base,s->foamP,s->foamV,s->births);
+    if(f.listen){
+        const int n=int(g.L)/HearCell;
+        if(!s->heard){alloc(*s,s->heard,size_t(n)*n,"ears");check(cudaMemset(s->heard,0,sizeof(float2)*n*n),"ears");}
+        hearSpray<<<blocks(int(HearMost)),NT>>>(g,s->foamP,s->foamV,s->births,n,s->heard);s->hears=true;
+    }
     check(cudaGetLastError(),"step");
     mark("sea   grid to markers","fine  grid to markers");
     readBlades(f,*s);
@@ -911,6 +938,15 @@ float seaSwell(const SeaState& s,float x,float z){
     float e=0.f;
     for(const auto& w:s.w)e+=w.amp*s.storm*std::cos(w.kx*x+w.kz*z-w.omega*s.time+w.phase);
     return e;
+}
+bool seaHear(Sea& f,std::vector<float2>& out){
+    auto* s=static_cast<State*>(f.impl);
+    if(!s||!s->heard||!s->hears)return false;
+    const int n=int(s->g.L)/HearCell;out.resize(size_t(n)*n);
+    check(cudaMemcpy(out.data(),s->heard,out.size()*sizeof(float2),cudaMemcpyDeviceToHost),"ears");
+    check(cudaMemsetAsync(s->heard,0,out.size()*sizeof(float2)),"ears");s->hears=false;
+    const float one=1.f/(f.R*f.R*f.R);for(float2& a:out){a.x*=one;a.y*=one;}
+    return true;
 }
 SeaHealth seaHealth(const Sea& f){
     SeaHealth h;

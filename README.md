@@ -2,11 +2,13 @@
 
 Row an old man and his wooden boat through an endless storm to his lighthouse, and tie up at the landing. Every wave near you is simulated water, not an animated surface. The hull floats on the water pressure, the oar blades push the water, and that push is what moves the boat and leaves the wake.
 
-**Engine: none. It's CUDA.** The water, the boat physics and the light are written from scratch. NVIDIA's DLSS sharpens the picture.
+**Engine: none. It's CUDA.** The water, the boat physics, the light and the sound are written from scratch. NVIDIA's DLSS sharpens the picture.
 
 ![An old man rows his boat to a stone landing at golden hour. Two ropes pull it alongside, below the steps that lead up to the lighthouse.](docs/landing.webp)
 
 *Home at last ([watch it in full](docs/landing.mp4)). The water really flows around the rock, and the ropes hold a boat that floats on it. A small autopilot steers here, with the same oars you get. Filmed frame by frame on an RTX 4090.*
+
+**Turn your sound on:** [the storm, with sound](docs/storm_sound.mp4). There is no recording in this game, not even a wave. Everything you hear is worked out while it happens. This one was rendered slowly on a processor, so listen more than you look: the game itself is sharper. The other films are silent.
 
 ![A lighthouse on a rocky island in a storm at golden hour. Waves break on the cliff below it, throw spray up the rock and pour back between the boulders.](docs/surf.webp)
 
@@ -73,6 +75,8 @@ The build puts the models and the DLSS runtime files beside `Ocean.exe`.
 | **N**, **B** | Samples per pixel (1 to 32), bounces (2 to 12) |
 | **U**, **Y** | DLSS mode, Ray Reconstruction |
 | **[** / **]** | Murkier or clearer water |
+| **Z**, **-** / **+** | Sound on or off, volume |
+| **I** | Gulls on or off |
 | **F11**, **F12**, **H** | Fullscreen, screenshot to Pictures, hide the text |
 
 Hold **Shift** with **N**, **B** or **U** to step backwards.
@@ -124,6 +128,8 @@ Optimization starts off. Press **O** to switch it on. It keeps the fine water on
 - **The fog** lies on the water and drifts in banks. The lighthouse beams show up where they cross it.
 - **The moon** stands to the left of the lighthouse, or off to the side. Clouds drift across it, glow at their edges and dim its light on the sea. It lights the foam, wood, fog and rain, and leaves a glittering path on the waves.
 - **The rain** follows the wind, which gusts, turns and swirls. It crosses the sea in sheets and blows harder in a stronger storm. Wood and stone get dark and glossy when wet.
+- **The sound** listens to the simulation. The water solver reports where water breaks into spray and how hard, and you hear that from sixteen directions around your ears. Bubbles ring at the pitch their size gives them. Oars splash when a blade really meets the water, the hull slaps and creaks, ropes groan while they stretch, and the wind follows the gusts that bend the rain. In a rough sea or worse, thunder follows each flash, as late as its distance asks for. Rain and thunder are shaped after measurements of real recordings, but none is played. It takes about a twentieth of one processor core and about 0.1 ms per frame on the graphics card.
+- **The gulls** circle the lighthouse, and you hear them from about 90 m away. Pitch, overtones and rhythm follow measurements of real herring gulls. They are busy by day, sleep at night and sit out a storm.
 - **The renderer** marches rays through the 3-D water. The optional path tracer reuses samples between pixels and frames. See Lin et al., [Generalized Resampled Importance Sampling](https://research.nvidia.com/labs/rtr/publication/lin2022generalized/).
 
 ### Known limits
@@ -137,11 +143,12 @@ Optimization starts off. Press **O** to switch it on. It keeps the fine water on
 - In a full storm the waves can carry him off faster than he rows.
 - The boat never breaks on the rock and the lines never tear.
 - With the surf off, waves pass through the island until the boat gets close. Spray from the surf does not reach the boat.
-- A few faint specks of spray can show on the floor of the boat.
 - The moon does not move across the sky or change its phase.
 - Rain does not push the water or fill the boat, and the wind does not push the boat.
 - The cloud towers billow slowly but do not grow or fall apart. Lightning shows as a glow inside them, without bolts.
-- There is no sound, so no thunder either.
+- You can hear the gulls but not see them yet.
+- The cloud towers are too far away to hear, so thunder sounds as if the storm were 1 to 3 km off. The cliff gives no echo.
+- A storm is louder than a calm sea, but by less than it really would be.
 - Reflections see a smooth fog without its banks.
 
 This is a visual simulation, not a tool for engineering or navigation.
@@ -165,12 +172,14 @@ The game loads the `.glb` files in [models](models). They open in Blender with t
 - [moon.cuh](src/moon.cuh): the moon, its halo and the stars.
 - [rain.cuh](src/rain.cuh), [drops.cuh](src/drops.cuh): the wind, the rain and the drops on the lens.
 - [path.cuh](src/path.cuh), [scene.cuh](src/scene.cuh): the path tracer and the models.
+- [listen.h](src/listen.h), [sound.h](src/sound.h), [gull.h](src/gull.h), [tone.h](src/tone.h): what there is to hear, and the voices of the sea, the boat, the weather and the gulls.
+- [speaker.h](src/speaker.h), [speaker.cpp](src/speaker.cpp): sends the sound to Windows.
 - [dlss.cpp](src/dlss.cpp), [ngx.cpp](src/ngx.cpp): the DLSS adapter.
 - [timing.h](src/timing.h): times each stage for `--bench --profile`.
 
 `src\build\Ocean.exe --check --report check.txt` runs the built-in checks for every storm level, water quality and light setting, rows into the landing and ties up there. It takes about 15 minutes. Add `--late` for the island alone.
 
-`src\build\Ocean.exe --bench --width 1920 --height 1080 --warmup 600 --frames 480 --film clip.mjpeg` films 8 seconds at 60 frames per second. The other options, such as `--extreme`, `--hour 1`, `--storm 4`, `--surf 1`, `--side` for light from the side or `--lens 2` for a longer lens, set the scene. `--view 3 --behind --ahead 130 --yaw .283` starts close to the side of the island where the waves hit. `--near 40` starts 10 m out from the landing, `--tied` starts tied up there, and `--visit` lets him row in by himself. The file is a row of JPEG pictures, which FFmpeg can turn into a video.
+`src\build\Ocean.exe --bench --width 1920 --height 1080 --warmup 600 --frames 480 --film clip.mjpeg` films 8 seconds at 60 frames per second. The other options, such as `--extreme`, `--hour 1`, `--storm 4`, `--surf 1`, `--side` for light from the side or `--lens 2` for a longer lens, set the scene. `--view 3 --behind --ahead 130 --yaw .283` starts close to the side of the island where the waves hit. `--near 40` starts 10 m out from the landing, `--tied` starts tied up there, and `--visit` lets him row in by himself. The file is a row of JPEG pictures with the sound in a `.wav` beside it, which FFmpeg can turn into a video. `--silent` starts without sound, `--volume 0.5` at half volume and `--no-gulls` without gulls.
 
 ## License
 

@@ -136,6 +136,17 @@ __global__ void shoreSpray(Shore q,int from,const float4* map,float dt){
     }
     q.drop[i]=p;q.fly[i]=v;
 }
+// How hard the cheap surf hits, in 16 directions around the island: x how hard, times where in y, z.
+__global__ void hearShore(Shore q,int from,float4* out){
+    const int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=q.walls)return;
+    const int id=q.wall[i];const float4 c=q.coast[from][id];
+    const float p=c.z*c.z*fminf(20.f,c.w);
+    if(!(p>.01f))return;
+    const float x=q.x+(id%ShoreN+.5f)*ShoreCell,z=q.z+(id/ShoreN+.5f)*ShoreCell;
+    const int k=int(floorf((atan2f(z,x)*(1.f/6.2831853f)+1.f)*16.f))&15;
+    atomicAdd(&out[k].x,p);atomicAdd(&out[k].y,p*x);atomicAdd(&out[k].z,p*z);
+}
 // Drawn once, as soft points that spread while they fly.
 // boat: middle of the fine water in the patch, y is zero if there is none.
 __global__ void splatShore(Shot s,Shore q,float3 o,float3 ax,float3 az,float3 boat,const float4* image,unsigned* sum){

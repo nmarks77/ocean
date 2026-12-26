@@ -1,6 +1,7 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cstddef>
+#include <vector>
 #include <cstdint>
 #include "hull.h"
 
@@ -86,6 +87,7 @@ struct Sea {
     bool ashore=false;           // fine zone only: its water comes from the patch at the island
     float3 world{},shift{};      // fine zone only: its middle in the world, and from the tile to the patch
     Patch patch{};
+    bool listen=false;           // somebody wants to hear it. Set before a step
     void* impl=nullptr;
 };
 struct SeaHealth { unsigned invalid=0,outside=0,spray=0,spare=0; double px=0,py=0,pz=0,y=0,e=0; float peak=0; };
@@ -107,6 +109,11 @@ void patchStep(Sea& s,const Sea& sea,const SeaVolume& surface,const Patch& where
 void seaHull(Sea& s,const Hull& h,const float* distance);
 void seaStorm(Sea& s,float storm);   // new target, the sea takes a while to follow
 SeaHealth seaHealth(const Sea& s);
+// What the surface has thrown up since the last call, over squares of HearCell units, row
+// by row along X: x is how much water, y how much energy. Counted per volume of water, so
+// that it does not depend on R. False if there is nothing new.
+constexpr int HearCell=8;
+bool seaHear(Sea& s,std::vector<float2>& squares);
 std::size_t seaBytes(const Sea& s);
 void seaDestroy(Sea& s) noexcept;
 // Predicted surface height of the forcing waves, relative to SeaDepth.

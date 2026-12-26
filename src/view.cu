@@ -975,7 +975,7 @@ struct State {
     Field pf{};int ptall=0;size_t patchBytes=0;                      // the patch at the island as a field of its own
     unsigned* pmass=nullptr;float2 *pa=nullptr,*pb=nullptr;ushort2* pvolume=nullptr;float *plevel=nullptr,*ptop=nullptr,*pblocks=nullptr;
     float2* plook=nullptr;float *pground[2]{};int pstanding=0;SeaFloor pnext{};bool pmoved=false;     // small maps of it, and the floor of the fine water in it
-    InPatch inside{};float ppeak=0;bool shored=false;SeaLine line[Ropes];bool tied=false;
+    float4* shoreHeard=nullptr;InPatch inside{};float ppeak=0;bool shored=false;SeaLine line[Ropes];bool tied=false;
 #ifndef SEA_CPU
     cudaArray_t parray=nullptr;cudaTextureObject_t ptexture=0;
 #endif
@@ -1038,7 +1038,7 @@ struct State {
 #ifndef SEA_CPU
         neuralDestroy(neural);
 #endif
-        void* all[]={mass,a,b,volume,level,top,raw,waves,ripples,zmass,za,zb,zvolume,zlevel,ztop,ground[0],ground[1],dome,soft,shape,detail,shore.tide,shore.echo[0],shore.echo[1],shore.flow[0],shore.flow[1],shore.coast[0],shore.coast[1],shore.drop,shore.fly,shoreMap,shoreWet,shoreRises,pmass,pa,pb,pvolume,plevel,ptop,pblocks,plook,pground[0],pground[1]};for(void* p:all)if(p)cudaFree(p);
+        void* all[]={shoreHeard,mass,a,b,volume,level,top,raw,waves,ripples,zmass,za,zb,zvolume,zlevel,ztop,ground[0],ground[1],dome,soft,shape,detail,shore.tide,shore.echo[0],shore.echo[1],shore.flow[0],shore.flow[1],shore.coast[0],shore.coast[1],shore.drop,shore.fly,shoreMap,shoreWet,shoreRises,pmass,pa,pb,pvolume,plevel,ptop,pblocks,plook,pground[0],pground[1]};for(void* p:all)if(p)cudaFree(p);
 #ifndef SEA_CPU
         if(texture)cudaDestroyTextureObject(texture);
         if(ztexture)cudaDestroyTextureObject(ztexture);
@@ -1386,6 +1386,7 @@ SeaVolume viewShoal(const SeaView& v){
     return o;
 }
 void viewShore(SeaView& v,const SeaFrame& r,float dt,Sea* patch,bool keep){
+    for(float4& a:v.air.shore)a=make_float4(0,0,0,0);
     auto* s=static_cast<State*>(v.impl);
     Field& f=s->f;Shore& q=s->shore;
     if(patch&&(!patch->impl||patch->count<100||!patch->faces))patch=nullptr;
@@ -1432,6 +1433,13 @@ void viewShore(SeaView& v,const SeaFrame& r,float dt,Sea* patch,bool keep){
     shoreMap<<<blocks(N),NT>>>(q,echo,now,s->shoreMap,s->shoreWet);
     shoreRise<<<blocks(ShoreRise*ShoreRise),NT>>>(s->shoreMap,s->shoreRises);
     if(dt>0.f&&!real)shoreSpray<<<blocks(q.drops),NT>>>(q,now,s->shoreMap,dt);
+    if(v.listen&&!real){
+        if(!s->shoreHeard)alloc(s->fixed,s->shoreHeard,16,"ears");
+        check(cudaMemset(s->shoreHeard,0,16*sizeof(float4)),"ears");
+        hearShore<<<blocks(q.walls),NT>>>(q,now,s->shoreHeard);
+        float4 a[16];check(cudaMemcpy(a,s->shoreHeard,sizeof a,cudaMemcpyDeviceToHost),"ears");
+        for(int i=0;i<16;i++){const float k=q.power*q.power,x=a[i].y,z=a[i].z;v.air.shore[i]=make_float4(k*a[i].x,k*(r.land.o.x*a[i].x+r.land.ax.x*x+r.land.az.x*z),0.f,k*(r.land.o.z*a[i].x+r.land.ax.z*x+r.land.az.z*z));}
+    }
     e=now|echo<<1;
     float rise[ShoreRise*ShoreRise];check(cudaMemcpy(rise,s->shoreRises,sizeof rise,cudaMemcpyDeviceToHost),"read surf");
     float most=0.f;bool sane=true;for(float a:rise){sane=sane&&a>=0.f&&a<40.f;most=std::fmax(most,a);}
@@ -1593,13 +1601,14 @@ static bool extremeFor(State& s,const SeaFrame& r,Air& a){
             e.strike=t+.7+mean*(.25+1.5*e.roll()*e.roll()+.35*e.roll());
             e.count=2+int(e.roll()*4.5f);float at=0.f;
             for(int i=0;i<e.count;i++){e.strokes[i]=at;e.force[i]=(i?.35f+.75f*e.roll():.55f+.45f*e.roll());at+=.045f+.17f*e.roll()*e.roll()+(e.roll()<.2f?.22f:0.f);}
-            e.bolting=Pieces;
+            e.bolting=Pieces;e.told=false;
         }
         w.flash=e.at;
         auto piece=[&](int i){paintBolt<<<(BoltW*BoltH/Pieces+255)/256,256>>>(w,a,e.bolt,e.first,i,Pieces,r.index);};
         if(e.bolting){if(r.reset)while(e.bolting)piece(--e.bolting);else piece(--e.bolting);}
         else if(t>=e.strike){
             const float q=float(t-e.strike);
+            if(!e.told){e.told=true;e.seen++;e.way=make_float3(e.at.x-w.x,e.at.y,e.at.z-w.z);}
             for(int i=0;i<e.count;i++)if(q>=e.strokes[i]){const float u=q-e.strokes[i];e.glow+=e.force[i]*(.80f*std::exp(-u/.045f)+.20f*std::exp(-u/.16f));}
             if(q>e.strokes[e.count-1]+.9f)e.strike=-1;
         }
@@ -1736,6 +1745,8 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
     c.m=moodAt(r.hour);c.surf=s->f.surf.map!=nullptr;
     stages.start();
     const Fall fall=fallFor(*s,r);
+    v.air.wind=make_float3(.25f*fall.speed.x,0.f,.25f*fall.speed.z);
+    if(s->extreme.shows&&v.air.bolts!=s->extreme.seen){v.air.bolts=s->extreme.seen;v.air.bolt=s->extreme.way;v.air.force=s->extreme.force[0];}
     c.air=airFor(*s,r);
     c.rain=fall;c.rain.amount=s->rain;c.rain.wet=s->wet;
     if(c.air.clouds){c.m.low=c.air.low;c.m.top=make_float3(.5f*(c.air.low.x+c.air.high.x),.5f*(c.air.low.y+c.air.high.y),.5f*(c.air.low.z+c.air.high.z));}

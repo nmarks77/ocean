@@ -50,7 +50,14 @@ struct SeaLook {              // small height maps read back for the camera
     float height(float x,float z)const;       // smooth water level
     float highest(float x,float z,float r)const;
 };
+// What the renderer knows about the weather and the shore, for the ears.
+struct SeaAir {
+    float3 wind{};            // m/s, gusts and all
+    int bolts=0;float3 bolt{};float force=0;   // lightning so far. The last one: which way (level), how far in metres, how strong
+    float4 shore[16]{};       // cheap surf hitting the rock, by direction seen from the island: how hard, times where (x, z)
+};
 struct SeaView {
+    SeaAir air;bool listen=false;
     SeaLook look; SeaStatus status;
     bool tuned=false;         // Optimization on. Set before viewSurface and viewDraw
     int upset=0;              // how often the surf had to start again because its numbers went wrong

@@ -26,7 +26,7 @@ struct Boat {
     double x=0,y=0,z=0;                              // centre of mass, not wrapped
     float q[4]={0,0,0,1};                            // x y z w
     float3 v{},w{},dv{},dw{};                        // velocity, spin, and their last change
-    float wet=0;
+    float wet=0,press=0;                             // press: how hard the water lifts, 1 carries the weight
     bool ready=false;
     static float3 add(float3 a,float3 b){return make_float3(a.x+b.x,a.y+b.y,a.z+b.z);}
     static float3 mul(float3 a,float s){return make_float3(a.x*s,a.y*s,a.z*s);}
@@ -75,7 +75,7 @@ struct Boat {
     // and cancels out once the guess is right.
     void react(const float* push,float dt){
         float3 A[3];axes(A[0],A[1],A[2]);
-        wet=std::min(1.f,push[6]/60.f);
+        wet=std::min(1.f,push[6]/60.f);press=push[1]/(mass*SeaGravity*dt);
         const float s=.06f+wet;
         const float em[3]={14.f*s,170.f*s,100.f*s},ej[3]={170.f*s,900.f*s,1500.f*s};
         const float J[3]={inertia.x,inertia.y,inertia.z};
@@ -241,7 +241,7 @@ struct Boat {
     }
     // Wood on rock. A few hundred points all over the planks look up how far the stone is.
     std::vector<float3> skin;
-    float scrape=0;                                  // how hard it rubs or knocks, for later
+    float scrape=0,knock=0;                          // how hard it rubs right now, and the hardest hit since somebody set it to zero
     void outline(const MeshModel& m){
         // One point of the hull per small cube is enough.
         struct Spot{int x,y,z;float3 p;};std::vector<Spot> all;
@@ -295,7 +295,7 @@ struct Boat {
             const float s=std::sqrt(dot(t,t));if(s<1e-3f)continue;
             t=mul(t,1.f/s);kick(h.r,mul(t,-std::min(s*ease(h.r,t),.38f*std::max(0.f,more))));
         }
-        scrape=std::max(scrape,std::min(1.f,most/(mass*9.f)));
+        scrape=std::max(scrape,std::min(1.f,most/(mass*9.f)));knock=std::max(knock,most/(mass*9.f));
         // What is still inside is moved out, a part of it per step.
         float3 shove=make_float3(0,0,0);
         for(const Hit& h:hits){const float left=h.deep-.04f-dot(shove,h.n);if(left>0)shove=add(shove,mul(h.n,left));}

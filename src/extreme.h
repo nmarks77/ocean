@@ -17,6 +17,7 @@ struct Extreme {
     std::mt19937 dice{77};
     int bolting=0,first=0;float3 at{};
     double strike=-1;float strokes[6]{},force[6]{};int count=0;float glow=0.f;
+    int seen=0;bool told=true;float3 way{};          // strikes so far and where the last one was, for the thunder
     float roll(){return float(dice()>>8)*(1.f/16777216.f);}
     ~Extreme(){
         if(growing.valid())growing.wait();

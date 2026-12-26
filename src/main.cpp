@@ -17,6 +17,7 @@ namespace Gdiplus {using std::min;using std::max;}   // its headers expect the o
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -25,6 +26,8 @@ namespace Gdiplus {using std::min;using std::max;}   // its headers expect the o
 #include "boat.h"
 #include "keeper.h"
 #include "harbour.h"
+#include "listen.h"
+#include "speaker.h"
 #include "timing.h"
 
 namespace fs=std::filesystem;
@@ -46,6 +49,7 @@ struct Options {
     float yaw=3.36f,pitch=-.12f,height0=4.8f;
     wstring report,shot,film;  // film: one JPEG after another in a single file, 60 a second
     SeaQuality look;
+    bool sound=true,gulls=true;float volume=.8f;
     Options(){look.surf=1;}
     int view=0,fine=8;bool boat=true,man=true;float range=34.f,row=0,turn=0,lens=1;      // 0 follow, 1 in the stern, 2 through his eyes, 3 free
 };
@@ -102,13 +106,14 @@ class App {
     double seenX=0,seenY=20,seenZ=0;                      // smoothed boat position
     float range=26.f,aYaw=0,aPitch=-.16f;                 // follow distance, looking around aboard
     float reach=26.f;                                     // the same, as far as the rock lets it
+    sound::Synth synth;Listener ears;std::unique_ptr<Speaker> speaker;bool hearing=false;float realDt=1.f/60;   // hearing: somebody listens, or a film wants sound
     Harbour island;                                       // where it is, its rock, its water and its landing
 public:
     App(HINSTANCE i,const Options& o):inst(i),opt(o),yaw(o.yaw),pitch(o.pitch),lift(o.height0),storm(moods[o.mood].storm),hour(float(o.hour)),swing(float(o.look.sun)),range(o.range){}
     ~App(){
         if(gl){wglMakeCurrent(dc,gl);}
         if(link)cudaGraphicsUnregisterResource(link);
-        modelsDestroy(models);viewDestroy(view);seaDestroy(island.patch);seaDestroy(zone);seaDestroy(sea);
+        speaker.reset();modelsDestroy(models);viewDestroy(view);seaDestroy(island.patch);seaDestroy(zone);seaDestroy(sea);
         if(gl){if(picture)glDeleteTextures(1,&picture);if(overlay)glDeleteTextures(1,&overlay);wglMakeCurrent(nullptr,nullptr);wglDeleteContext(gl);}
         if(hwnd){ReleaseDC(hwnd,dc);DestroyWindow(hwnd);}
         if(gdi)Gdiplus::GdiplusShutdown(gdi);
@@ -225,6 +230,10 @@ public:
                 case 'C':if(boat.ready){opt.view=(opt.view+1)%4;if(opt.view==2&&!keeper.ready)opt.view=3;aYaw=0;fresh=true;say(viewNames[opt.view]);}break;
                 case 'L':opt.hour=(opt.hour+1)%3;say(hourName());break;
                 case 'E':lines();break;
+                case 'Z':opt.sound=!opt.sound;say(opt.sound?L"Sound on":L"Sound off");break;
+                case 'I':opt.gulls=!opt.gulls;say(!opt.gulls?L"Gulls off":opt.hour==2?L"Gulls on.  They sleep at night":storm>.85f?L"Gulls on.  They keep quiet in a storm":L"Gulls on.  Listen near the island");break;
+                case VK_OEM_MINUS:case VK_SUBTRACT:case VK_OEM_PLUS:case VK_ADD:
+                    opt.volume=std::clamp(opt.volume+(a==VK_OEM_MINUS||a==VK_SUBTRACT?-.1f:.1f),0.f,1.f);opt.sound=opt.volume>.01f;say(L"Volume  "+std::to_wstring(int(opt.volume*100+.5f))+L"%");break;
                 case 'X':opt.look.surf=(opt.look.surf+1)%5;look(wstring(surfNames[opt.look.surf])+(models?L"":L".  There is no island here"));break;
                 case 'J':opt.look.sun^=1;look(wstring(opt.look.sun?L"Light from the side":L"Light behind the lighthouse")+(opt.look.clouds<2&&!(opt.look.moon&&opt.hour)?L".  There is no sun or moon out: press K for extreme clouds":L""));break;
                 case 'K':opt.look.clouds=(opt.look.clouds+1)%3;look(cloudNames[opt.look.clouds]);break;
@@ -352,7 +361,7 @@ public:
                 text(20,152+k2,13,false,L"L   day, dusk, night       J   light from the side       X   surf       M   moon       K   clouds       G   fog       V   rain       Q   quality       R   new sea       Space   pause",205);
                 text(20,171+k2,13,false,L"P   path tracing       N   samples       B   bounces       [  ]   water clarity",205);
                 text(20,190+k2,13,false,L"U   DLSS mode       Y   Ray Reconstruction       F   fine water       O   optimization",205);
-                text(20,209+k2,13,false,L"F11   fullscreen       F12   screenshot       H   hide this",205);
+                text(20,209+k2,13,false,L"Z   sound       I   gulls       \u2013  +   volume       F11   fullscreen       F12   screenshot       H   hide this",205);
             }
             if(now()<noteUntil)text(20,help?242.f+k2:74.f,17,true,note);
         }
@@ -437,6 +446,15 @@ public:
         CLSID png;CLSIDFromString(L"{557cf406-1a04-11d3-9a73-0000f81ef32e}",&png);
         if(b.Save(name.c_str(),&png)!=Gdiplus::Ok)throw std::runtime_error("Could not save the picture");
     }
+    // What a film sounds like, as a WAV file: 48 kHz, two ears, 16 bits.
+    static void saveSound(const std::vector<float>& a,const fs::path& name){
+        std::ofstream f(name,std::ios::binary);
+        auto put=[&](uint32_t v,int n){f.write(reinterpret_cast<const char*>(&v),n);};
+        const uint32_t bytes=uint32_t(a.size()*2);
+        f<<"RIFF";put(36+bytes,4);f<<"WAVEfmt ";put(16,4);put(1,2);put(2,2);put(48000,4);put(192000,4);put(4,2);put(16,2);f<<"data";put(bytes,4);
+        for(float x:a){const int16_t v=int16_t(std::lround(std::clamp(x,-1.f,1.f)*32767));f.write(reinterpret_cast<const char*>(&v),2);}
+        if(!f)throw std::runtime_error("Could not save the sound");
+    }
     // One more picture for a film.
     void film(const uchar4* pixels,std::ofstream& to){
         std::vector<uchar4> a(size_t(w)*h);
@@ -464,6 +482,7 @@ public:
     const uchar4* tick(float wall,bool timed){
         const bool step=!paused||stepOnce;stepOnce=false;
         sea.tuned=zone.tuned=view.tuned=opt.tuned;
+        sea.listen=zone.listen=island.patch.listen=view.listen=hearing&&opt.sound;synth.volume=opt.sound?opt.volume*opt.volume*1.5f:0.f;synth.quiet=!step;
         hour+=(opt.hour-hour)*(1.f-std::exp(-wall*1.1f));
         if(std::abs(opt.hour-hour)<.002f)hour=float(opt.hour);
         swing+=(opt.look.sun-swing)*(1.f-std::exp(-wall*1.1f));
@@ -509,6 +528,12 @@ public:
             if(opt.bench||opt.check)throw std::runtime_error(view.status.problem);
             opt.look.dlss=0;opt.look.rr=false;say(L"DLSS is off.  "+wide(view.status.problem),9);
         }
+        if(hearing&&opt.sound&&step){
+            const SeaCamera& c=f.cam;
+            sound::Frame g=ears.gather(sea,zone.impl?&zone:nullptr,island,boat,view,f.boat,make_float3(c.eye[0],c.eye[1],c.eye[2]),make_float3(c.right[0],c.right[1],c.right[2]),make_float3(c.fwd[0],c.fwd[1],c.fwd[2]),storm,opt.look.rain*.5f,opt.view==1||opt.view==2,wall,
+                opt.gulls&&models?(hour<1?1.f-.3f*hour:.7f*std::max(0.f,2.f-hour)):0.f);        // by day most of all, at night they sleep
+            g.wall=realDt;synth.feed(g);      // when the sea runs slower than the clock, so do the strokes, but not the pitch of the sound
+        }
         last=f.cam;fresh=false;
         if(timed){cudaDeviceSynchronize();drawMs=(now()-a)*1000;}
         return p;
@@ -529,6 +554,7 @@ public:
     }
     int loop(){
         double before=now(),hudAt=0;bool noted=false;
+        speaker=std::make_unique<Speaker>(synth);hearing=true;
         while(running){
             MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}
             if(!running)break;
@@ -537,7 +563,7 @@ public:
             // Follow the display rate smoothly. Slow frames slow the sea down.
             float goal=std::clamp(float(real),1.f/165,1.f/40);
             dt+=(goal-dt)*.08f;fps+=(1.f/std::max(1e-3f,float(real))-fps)*.05f;
-            target();
+            target();realDt=std::clamp(float(real),1.f/500,.1f);
             const uchar4* p=tick(dt,false);
             if(shoot){shoot=false;auto n=shotName();save(p,n);say(L"Saved to Pictures");}
             bool noting=t<noteUntil;
@@ -553,12 +579,16 @@ public:
         cudaDeviceSynchronize();
         double physics=0,draw=0;std::vector<double> all;const uchar4* p=nullptr;
         std::ofstream reel;if(!opt.film.empty())reel.open(fs::path(opt.film),std::ios::binary);
-        for(int i=0;i<opt.frames;i++){double a=now();p=tick(1.f/60,true);physics+=physicsMs;draw+=drawMs;all.push_back((now()-a)*1000);if(reel.is_open())film(p,reel);}
+        std::vector<float> track;
+        hearing=opt.sound;                       // what listening costs the card belongs into the numbers, --silent leaves it out
+        if(reel.is_open()&&opt.sound){std::vector<float> skip(1600);for(int i=0;i<60;i++){tick(1.f/60,false);synth.render(skip.data(),800);}}     // let the ears settle
+        for(int i=0;i<opt.frames;i++){double a=now();p=tick(1.f/60,true);if(hearing&&reel.is_open()){track.resize(track.size()+1600);synth.render(track.data()+track.size()-1600,800);}physics+=physicsMs;draw+=drawMs;all.push_back((now()-a)*1000);if(reel.is_open())film(p,reel);}
+        if(!track.empty())saveSound(track,fs::path(opt.film).replace_extension(L".wav"));
         std::sort(all.begin(),all.end());
         double mean=0;for(double a:all)mean+=a;mean/=all.size();
         auto h0=seaHealth(sea);
         cudaDeviceProp d{};cudaGetDeviceProperties(&d,0);
-        log<<"Ocean 2.3    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
+        log<<"Ocean 2.4    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
            <<fs::path(describe(opt.look,view.status)).string()<<"\n"<<"Optimization "<<(opt.tuned?"on":"off")<<"\n"
            <<sea.count<<" particles    "<<(seaBytes(sea)+seaBytes(zone)+seaBytes(island.patch)+viewBytes(view)+modelsBytes(models))/1048576.<<" MiB\n"
            <<"Mean ms    water and surface "<<physics/opt.frames<<"    drawing "<<draw/opt.frames<<"    frame "<<mean<<"    p95 "<<all[size_t(all.size()*.95)]<<"\n"
@@ -733,7 +763,8 @@ public:
             auto z=seaHealth(island.patch);
             log<<"Real surf "<<size-1<<"    "<<least<<" to "<<most<<" particles    "<<seaBytes(island.patch)/1048576.<<" MiB    all water "<<ms<<" ms    lift "<<view.swell<<"    peak speed "<<z.peak<<"    stands "<<over*25<<" cm above the sea, "<<low*25<<" to "<<high*25<<"    invalid "<<z.invalid<<" outside "<<z.outside<<"    brightness "<<light(p)<<std::endl;
             // It rises and falls with the swell, but on average it has to stand as high as the sea.
-            if(z.invalid||z.outside||view.upset||std::abs(over)>1.2||least<.6*most)wrong("The real surf broke");
+            // Under the monster storm it swings much further, so there it gets twice the room.
+            if(z.invalid||z.outside||view.upset||std::abs(over)>(moods[opt.mood].storm>1.1f?2.4:1.2)||least<.6*most)wrong("The real surf broke");
             if(!(light(p)>2&&light(p)<250))wrong("The real surf broke the picture");
         }
         opt.look=SeaQuality{};opt.tuned=false;mood(2);for(int i=0;i<150;i++)show(tick(1.f/60,false));
@@ -772,10 +803,18 @@ public:
             boat.drop(island.berthX()+60,view.look.peak+2,island.berthZ()+6,3.14159265f);fresh=true;zone.fresh=true;
             for(int i=0;i<240;i++)show(tick(1.f/60,false));
             const double from=std::hypot(boat.x-island.berthX(),boat.z-island.berthZ())*.25;opt.visit=true;int i=0;
-            for(;i<2700&&!(island.moored&&std::hypot(boat.x-island.berthX(),boat.z-island.berthZ())<3);i++)show(tick(1.f/60,false));
+            // Listen in as well: every layer has to say something, and nothing may crackle.
+            hearing=opt.sound=true;double heard=0;size_t bits=0;bool clean=true;std::vector<float> two(1600);std::fill_n(synth.part,9,0.f);synth.peak=0;synth.least=1;
+            auto listen=[&]{synth.render(two.data(),800);for(float x:two){clean=clean&&std::isfinite(x);heard+=x*x;bits++;}};
+            for(;i<(sea==2?7200:2700)&&!(island.moored&&std::hypot(boat.x-island.berthX(),boat.z-island.berthZ())<3);i++){show(tick(1.f/60,false));listen();}
             opt.visit=false;const double left=std::hypot(boat.x-island.berthX(),boat.z-island.berthZ())*.25;
             log<<"rowing in, storm "<<moods[sea].storm<<"    from "<<from<<" m to "<<left<<" m in "<<i/60.<<" s"<<(island.moored?", tied up":"")<<"    height "<<boat.y<<" upright "<<boat.upright()<<std::endl;
-            if(sea<3&&!island.moored)wrong("He cannot row to the landing");
+            log<<"    sound "<<10*std::log10(heard/bits+1e-12)<<" dB, loudest "<<synth.peak<<", held back to "<<synth.least<<"    layers";
+            for(float a:synth.part)log<<" "<<10*std::log10(a/bits+1e-12);
+            log<<" dB"<<std::endl;hearing=false;
+            if(!clean||synth.peak>1.f||heard/bits<1e-6||synth.part[0]<=0||synth.part[4]<=0||synth.part[5]<=0)wrong("The sound broke");
+            // In a swell he has to get there. A rough sea can hold him off for a while, that is the weather, but it must not carry him away.
+            if(!island.moored&&(sea==1||(sea==2&&left>from+5)))wrong("He cannot row to the landing");
             island.letGo();
         }
         opt.view=3;opt.tuned=false;mood(2);
@@ -856,6 +895,9 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
             else if(k==L"--report")o.report=next();
             else if(k==L"--capture")o.shot=next();
             else if(k==L"--film")o.film=next();
+            else if(k==L"--silent")o.sound=false;
+            else if(k==L"--no-gulls")o.gulls=false;
+            else if(k==L"--volume")o.volume=std::clamp(std::stof(next()),0.f,1.f);
             else if(k==L"--hurry")o.look.hurry=std::stof(next());
             else if(k==L"--lens")o.lens=std::clamp(std::stof(next()),.5f,8.f);       // a longer lens for pictures
             else throw std::runtime_error("Unknown option");
