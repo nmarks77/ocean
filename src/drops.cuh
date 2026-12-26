@@ -27,13 +27,22 @@ DEV void drawLine(const Shot& s,const Veil& v,float3 a,float3 b,float thick,floa
     alpha*=fminf(1.f,sharp/(2.f*r));
     float dx=x1-x0,dy=y1-y0;
     const float len=sqrtf(dx*dx+dy*dy);
-    const int n=min(700,1+int(fmaxf(fabsf(dx),fabsf(dy))));
     if(fmaxf(x0,x1)<-r||fmaxf(y0,y1)<-r||fminf(x0,x1)>s.w+r||fminf(y0,y1)>s.h+r)return;
+    // One step per pixel along the longer side, and only where the line crosses the picture.
+    const int n=1+int(fminf(60000.f,fmaxf(fabsf(dx),fabsf(dy))));
     const bool steep=fabsf(dy)>=fabsf(dx);
+    float in=0.f,out=1.f;
+    for(int e=0;e<2;e++){
+        const float o=e?y0:x0,g=e?dy:dx,most=(e?s.h:s.w)+r;
+        if(fabsf(g)<1e-3f)continue;
+        const float a0=(-r-o)/g,a1=(most-o)/g;in=fmaxf(in,fminf(a0,a1));out=fminf(out,fmaxf(a0,a1));
+    }
+    if(in>=out)return;
+    const int i0=int(in*n),i1=min(n,int(out*n)+1),all=i1-i0+1;
     const float stretch=len>1e-3f?len/fmaxf(fabsf(dx),fabsf(dy)):1.f,half=(r+.5f)*stretch;
     const float dist=sqrtf(dot3(a,a));
-    const int last=piece+1==pieces?n:(n+1)*(piece+1)/pieces-1;
-    for(int i=(n+1)*piece/pieces;i<=last;i++){
+    const int last=i0+all*(piece+1)/pieces-1;
+    for(int i=i0+all*piece/pieces;i<=last;i++){
         const float t=float(i)/n,cx=x0+dx*t,cy=y0+dy*t;
         const float end=n>3?fminf(1.f,fminf(t,1.f-t)*5.f+.15f):1.f;
         if(cx<-r||cy<-r||cx>s.w+r||cy>s.h+r)continue;
@@ -99,6 +108,57 @@ __global__ void rainAir(Shot s,Veil v,int layer,int count,int pieces){
     const float thick=(.0070f+.0085f*size*size)*(layer==2?1.8f:1.f);
     const float3 d=a*(1.f/r);
     drawLine(s,v,a,a-speed*s.rain.shutter,thick,(.17f+.27f*size*size)*show,lampOn(s,p,d),all%pieces,pieces);
+}
+// Where drops end. Each splash follows one drop down along the wind to the first solid thing in its way, so
+// it bursts on steps, planks, rails and his cap, and never under a roof. Stone and iron throw the water up,
+// wood less, a puddle sends up fewer and thicker drops, and grass and wool swallow nearly all of it.
+template<class S> __global__ void rainLands(Shot s,Veil v,S c,int layer,int side,int each){
+    const int id=blockIdx.x*blockDim.x+threadIdx.x;
+    if(id>=side*side*each)return;
+    const float C=layer==0?.50f:.95f,life=.34f;
+    const float3 mid=s.eye+s.fwd*(layer==0?.40f*side*C:.42f*side*C);
+    const int cx=int(floorf(mid.x/C))-side/2+id%side,cz=int(floorf(mid.z/C))-side/2+id/side%side,q=id/(side*side);
+    unsigned h=hashi(unsigned(cx)*73856093u^unsigned(cz)*19349663u^unsigned(q)*83492791u^unsigned(layer)*911u);
+    const float t=s.rain.time/life+float(h>>12)*(1.f/1048576.f),slot=floorf(t),age=(t-slot)*life;
+    if(age>.19f)return;                               // it is over quickly
+    h=hashi(h^hashi(unsigned(int(slot))+3u));
+    auto pick=[&]{h=hashi(h+0x9e3779b9u);return float(h>>8)*(1.f/16777216.f);};
+    const float share=s.rain.amount>1.f?.30f+.70f*(s.rain.amount-1.f):.30f*s.rain.amount;
+    if(pick()>share)return;
+    // Behind the rock the wind is weak and drops fall steeper. Else the lee side would stay dry in a storm.
+    const float3 way=unit(make_float3(s.rain.speed.x*.25f,-30.f,s.rain.speed.z*.25f));
+    const float3 aim=make_float3((cx+pick())*C,s.eye.y-6.f,(cz+pick())*C);
+    const float size=pick(),far0=70.f/fmaxf(.3f,-way.y);
+    const float3 from=aim-way*far0;
+    Hit hit=noHit(far0+90.f);
+    if(!traceScene<false>(c,from,way,.05f,hit)||!hit.id)return;
+    const int which=hitMesh(hit);
+    if(which>=SceneMeshes)return;
+    const float3 p=from+way*hit.t;
+    if((which==1||which==2)&&p.y<SeaDepth+2.f)return;  // the sea has its own
+    const float3 a=p-s.eye;const float r=sqrtf(dot3(a,a));
+    if(r<1.2f||r>(layer==0?.62f:.70f)*side*C||dot3(a,s.fwd)<.4f)return;
+    if(layer==1&&r<.30f*side*C*.50f)return;           // the finer ones are there already
+    const SceneMesh& m=c.m[which];const MeshTri& w=m.tri[hit.id&0xfffffffu];
+    float3 n=make_float3(w.e1.y*w.e2.z-w.e1.z*w.e2.y,w.e1.z*w.e2.x-w.e1.x*w.e2.z,w.e1.x*w.e2.y-w.e1.y*w.e2.x);
+    n=unit(m.ax*n.x+m.ay*n.y+m.az*n.z);if(dot3(n,way)>0.f)n=n*-1.f;
+    if(dot3(n,way)>-.12f)return;
+    const int kind=m.mat[w.mat].kind;
+    const float throws=kind==KindMan?.35f:kind==KindLawn?.12f:kind==KindWood?.75f:1.f;
+    if(pick()>throws)return;
+    const bool wet=n.y>.93f&&(kind==KindHewn||kind==KindRock)&&pick()<.45f*s.rain.pool;
+    const float3 u=unit(fabsf(n.y)<.9f?make_float3(n.z,0.f,-n.x):make_float3(1.f,-n.x/fmaxf(.1f,n.y),0.f)),e=make_float3(n.y*u.z-n.z*u.y,n.z*u.x-n.x*u.z,n.x*u.y-n.y*u.x);
+    const float show=ramp((layer==0?.62f:.70f)*side*C,(layer==0?.44f:.50f)*side*C,r),lamp=lampOn(s,p,a*(1.f/r));
+    const int parts=wet?4:6+int(4.f*size);
+    for(int k=0;k<parts;k++){
+        const float turn=6.2831853f*(k+pick())/parts,wild=pick(),out=wet?.6f+1.6f*wild:1.2f+5.2f*wild,up=(wet?4.8f:2.2f)+5.6f*pick()*(.4f+size);
+        const float3 g=(u*(cosf(turn)*out)+e*(sinf(turn)*out)+n*up)*(kind==KindMan||kind==KindWood?.75f:1.f)+make_float3(s.rain.speed.x,0.f,s.rain.speed.z)*.05f;
+        auto at=[&](float b){return a+g*b-make_float3(0.f,19.6f*b*b,0.f);};
+        const float3 now=at(age);
+        if(dot3(now-a,n)<.01f)continue;               // it has come down again
+        const float b=fmaxf(0.f,age-s.rain.shutter*(.25f+.30f*wild));
+        drawLine(s,v,now,at(b),(wet?.0085f:.0040f)+.0060f*pick()*(.4f+size),(.50f+.25f*size)*show*ramp(.19f,.10f,age),lamp);
+    }
 }
 // The colour behind drops, from the picture and the whole sky.
 DEV float3 rained(const Shot& s,const Veil& v,int px,int py,float3 c){

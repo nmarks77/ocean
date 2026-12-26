@@ -16,6 +16,7 @@ struct Frame {
     struct Oar {V3 at;float under=0,speed=0,load=0,swing=0,drip=0;} oar[2];
     int lines=0;V3 line[2];float pull[2]{};          // ropes: where, and how tight
     int bolts=0;V3 bolt;float force=0;               // lightning so afar, and the last one
+    int steps=0;V3 foot;float tread=0;int under=0;   // footsteps so far, and the last one. under: 0 stone, 1 grass, 2 wood
     float cheer=0;V3 bird[Flock::Birds];             // gulls: how much they feel like calling, and where they fly
 };
 // ------------------------------------------------------------------ things that sound
@@ -82,7 +83,7 @@ private:
     Smooth sea,blow,wet,boatNear,scrape,wash,volumeNow,hush;float farGain=0,windGain=0,whistleGain=0,buffetGain=0,rainGain=0,plankRate=0,scrapeGain=0,washGain=0;
     Filter scrapeF,washF,frothF,gust[2];Smooth surge,froth;float surgeTo=1,fizzTo=.5f,frothGain=0,washNow=0,frothNow=0;Ears scrapeE,washE,plankE;Pink washPink;
     float sway[4]{},limiter=0;
-    float sinceSlam=1,sinceKnock=1,sinceDip[2]{1,1},underWas[2]{},swingWas[2]{},loadWas[2]{},pullWas[2]{},pressWas=1,lapIn=.4f;int boltsWas=-1;
+    float sinceSlam=1,sinceKnock=1,sinceDip[2]{1,1},underWas[2]{},swingWas[2]{},loadWas[2]{},pullWas[2]{},pressWas=1,lapIn=.4f;int boltsWas=-1,stepsWas=-1;
     // Thunder on its way. Many claps from many parts of a long bolt.
     struct Clap {float at=0,up=.01f,fade=1,low=0,high=0;};
     struct Storm {bool on=false;float t=0;Clap clap[26];int n=0;float side=0;V3 way;} storm[4];int nextStorm=0;
@@ -146,6 +147,20 @@ private:
         }
         Burst& b=burst[nextBurst];nextBurst=(nextBurst+1)%14;
         b=Burst{};b.on=true;b.up=.0008f;b.down=.012f+.045f*deep;b.from=2600.f-1700.f*deep;b.to=700.f-480.f*deep;b.gain=(.34f+.9f*deep)*g;b.q=.8f;b.e.place(side,front,1);b.e.block(1);
+    }
+    // A boot comes down: the heel, and a moment later the sole. Soft, with some grit under it or some water; never a thud.
+    void footfall(V3 at,float hard,int kind){
+        float side,front,afar;aim(at,side,front,afar);const float g=fall(afar)*hard*(.75f+.5f*dice.one()),damp=std::min(1.f,wet.now);
+        const bool grass=kind==1;
+        for(int k=0;k<2;k++){
+            Burst& b=burst[nextBurst];nextBurst=(nextBurst+1)%14;b=Burst{};b.on=true;b.q=.55f;b.t=-(k?.085f+.05f*dice.one():0.f);
+            b.up=grass?.016f:.006f;b.down=(grass?.050f:.024f)*(k?1.35f:1.f);
+            b.from=(grass?1500.f:1250.f)+500.f*dice.one()+(k?500.f:0.f);b.to=grass?900.f:620.f;b.gain=(k?.42f:.56f)*(grass?.75f:1.f)*g;
+            b.e.place(side,front,1);b.e.block(1);
+        }
+        if(damp>.05f){                               // wet ground: a thin film squeezed out from under the sole
+            Fizz& z=fizz[nextFizz];nextFizz=(nextFizz+1)%24;z.left=z.all=.11f+.07f*dice.one();z.rate=260.f*damp;z.tiny=.0008f;z.big=.0021f;z.gain=.17f*g*damp;z.side=side;z.front=front;
+        }
     }
     void thunder(){
         // The towers stand 25 to 45 km away. From there nobody hears a thing: in fair weather it stays silent,
@@ -292,7 +307,8 @@ private:
             const float d=length(f.bird[i]-f.ear),v=birdFar[i]>0?std::clamp((d-birdFar[i])/std::max(1e-3f,f.wall),-16.f,16.f):0.f;birdFar[i]=d;gull[i].dop+=(343.f/(343.f+v)-gull[i].dop)*.2f;
         }
         if(boltsWas>=0&&f.bolts>boltsWas)thunder();
-        boltsWas=f.bolts;was=f;
+        if(stepsWas>=0&&f.steps>stepsWas)footfall(f.foot,f.tread,f.under);
+        boltsWas=f.bolts;stepsWas=f.steps;was=f;
     }
     void samples(float* out,int n){
         const float t=1.f/Block;
@@ -330,7 +346,7 @@ private:
                 if(x*x+y*y<1e-7f)r.on=false;
             }
             for(Burst& b:burst)if(b.on){
-                b.t+=1.f/Rate;const float e=(1.f-std::exp(-b.t/b.up))*std::exp(-b.t/b.down);
+                b.t+=1.f/Rate;if(b.t<0)continue;const float e=(1.f-std::exp(-b.t/b.up))*std::exp(-b.t/b.down);
                 if((int(b.t*Rate)&31)==1)b.f.tune(b.to+(b.from-b.to)*std::exp(-b.t/(b.down*.8f)),b.q);
                 b.f.go(dice.two()*e*b.gain);b.e.go(b.f.band*1.5f+b.f.low*.3f,p[5]);
                 if(b.t>7*b.down)b.on=false;

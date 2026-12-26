@@ -33,6 +33,7 @@ inline V bend(V a,V c,double l1,double l2,V pole){
 }
 struct Keeper {
     static constexpr int Bones=49;
+    static constexpr int Count=Bones;                // 5 down the middle, 22 on each side
     static constexpr double Grip=.57,Seat=.505,Floor=.125;     // hands on the shaft, from the oarlock
     bool ready=false;
     float bones[Bones*12]{};                         // rest to boat, for every bone of the model, in sea units
@@ -78,7 +79,52 @@ struct Keeper {
         double more=0;
         for(int k=0;k<4;k++){fit(swing,dip,upright,yaw,nod,headless,more);if(miss<.004)break;more+=1.5*miss;}
     }
+    // On his feet: where his hips are, which way every part looks, and where his ankles have to be.
+    struct Stand {
+        pose::V hip,ankle[2],knee[2],left;pose::M hips,spine,chest,neck,head,foot[2];   // hip: between the leg joints
+        double swing[2]{},bend[2]{},wide[2]{},seat=0;                                   // arms: forward, elbow, outward. seat: how much of him still sits
+    };
+    pose::V spotOf(int s,int k)const{return s<0?middle():rest[limb(s,k)];}
+    pose::V middle()const{return pose::operator*(pose::operator+(rest[thigh(0)],rest[thigh(1)]),.5);}
+    static pose::M bodyOf(const pose::M& a){return a;}
+    // r, o: how the boat lies, as long as a part of him still sits in it.
+    void stand(const Stand& a,const pose::M& r,pose::V o,bool headless){
+        using namespace pose;
+        // Where he would sit right now, for the way up and down.
+        static thread_local M R1[Count];static thread_local V h1[Count];
+        const bool both=a.seat>0;if(both)for(int i=0;i<Count;i++){R1[i]=r*Rs[i];h1[i]=r*hs[i]+o;}
+        auto mid=[&](int i,const M& m){return both?slerp(m,R1[i],a.seat):m;};
+        V hip=a.hip;if(both)hip=hip+(h1[0]+R1[0]*(middle()-rest[0])-hip)*a.seat;
+        R[0]=mid(0,a.hips);h[0]=hip-R[0]*(middle()-rest[0]);
+        set(1,0,mid(1,a.spine));set(2,1,mid(2,a.chest));set(3,2,mid(3,a.neck));set(4,3,mid(4,a.head));
+        miss=0;
+        for(int s=0;s<2;s++){
+            const double way=s?-1:1;const V fw=cross(a.left,{0,0,1});
+            const int cl=limb(s,0),ua=limb(s,1),fa=limb(s,2),hd=limb(s,3),th=limb(s,4),sh=limb(s,5),ft=limb(s,6);
+            set(cl,2,mid(cl,a.chest));
+            const M up=turn(fw,-way*a.wide[s])*turn(a.left,-a.swing[s])*a.chest,low=turn(a.left,-a.bend[s])*up;
+            set(ua,cl,mid(ua,up));set(fa,ua,mid(fa,low));
+            // Palms towards his legs, fingers together and a little curled.
+            auto fi=[&](int i,int j){return limb(s,7+3*(i-1)+j-1);};
+            const V k=(rest[fi(2,1)]+rest[fi(3,1)]+rest[fi(4,1)])*(1./3),f0=unit(k-rest[hd]);V c0=rest[fi(2,1)]-rest[fi(5,1)];c0=unit(c0-f0*dot(c0,f0));V p0=cross(f0,c0);if(dot(p0,tip[s][1]-rest[fi(3,1)])<0)p0=p0*-1;
+            const M palm=low*turn({0,0,1},way*.55);set(hd,fa,mid(hd,palm));
+            static const double in[]={0,-.10,-.15,.04,.17,.27},curl[]={0,.20,.50,.80};
+            for(int i=1;i<6;i++)for(int j=1;j<4;j++){const int f=fi(i,j);const M c=palm*turn(cross(f0,c0),in[i])*turn(cross(f0,p0),curl[j]*(i==1?.25:.75+.08*i));set(f,j==1?hd:f-1,mid(f,c));}
+            const V top=h[0]+R[0]*(rest[th]-rest[0]);V an=a.ankle[s];
+            const V kn=bend(top,an,len(rest[sh]-rest[th]),len(rest[ft]-rest[sh]),a.knee[s]);
+            aim(th,0,rest[sh]-rest[th],kn-top,R[0]);aim(sh,th,rest[ft]-rest[sh],an-(h[th]+R[th]*(rest[sh]-rest[th])),R[th]);
+            set(ft,sh,a.foot[s]);miss=std::max(miss,len(h[ft]-an));
+        }
+        give(headless);
+    }
 private:
+    pose::M Rs[49];pose::V hs[49];                   // how he sits
+    static pose::M slerp(const pose::M& a,const pose::M& b,double t){
+        using namespace pose;const M d=b*flip(a);const double c=std::clamp((d.m[0]+d.m[4]+d.m[8]-1)*.5,-1.,1.),w=std::acos(c);
+        if(w<1e-5)return a;
+        V n{d.m[7]-d.m[5],d.m[2]-d.m[6],d.m[3]-d.m[1]};if(len(n)<1e-7)return t<.5?a:b;
+        return turn(n,w*t)*a;
+    }
     void fit(const float* swing,const float* dip,pose::V upright,double yaw,double nod,bool headless,double more){
         using namespace pose;
         const V Y{0,1,0};const M Z=turn({0,0,1},-1.57079632679);              // the model faces -Y
@@ -127,6 +173,11 @@ private:
             aim(t,0,rest[n]-rest[t],kn-hj,R0);aim(n,t,rest[o]-rest[n],an-(h[t]+R[t]*(rest[n]-rest[t])),R[t]);
             set(o,n,turn(Y,.10)*turn({0,0,1},side*-.05)*Z);
         }
+        for(int i=0;i<Count;i++){Rs[i]=R[i];hs[i]=h[i];}
+        give(headless);
+    }
+    void give(bool headless){
+        using namespace pose;
         const V e=h[4]+R[4]*(V{0,-.125,1.705}-rest[4]);eye=make_float3(float(e.x*MeshScale),float(e.z*MeshScale),float(-e.y*MeshScale));
         for(int i=0;i<Count;i++){
             const M& a=R[i];float* b=bones+12*slot[i];
@@ -137,7 +188,6 @@ private:
             for(int j=0;j<3;j++){for(int k=0;k<3;k++)b[4*j+k]=float(c*q[3*j+k]);b[4*j+3]=float(p_[j]-c*(q[3*j]*r_[0]+q[3*j+1]*r_[1]+q[3*j+2]*r_[2]));}
         }
     }
-    static constexpr int Count=Bones;                // 5 down the middle, 22 on each side
     static constexpr double seatX=-.239;
     pose::V rest[Count],tip[2][2],pin[2],h[Count],up{0,0,1};pose::M R[Count];
     int slot[Count]{};double clock=0,look=0;

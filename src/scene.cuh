@@ -1,7 +1,7 @@
 // Solid things in the picture: boat, oars, keeper, lighthouse and rock. Rays find
 // them through a bounding box tree that mesh.cpp builds from the .glb files.
 constexpr int SceneMeshes=6,Man=5,Aboard=1|8|16|32;   // boat, both oars, the old man
-constexpr int MeshImages=4;
+constexpr int MeshImages=5;
 struct SceneMesh {
     const MeshTri* tri;const MeshCorner* corner;const MeshNode* node;const MeshMaterial* mat;
     const uchar4 *paint[MeshImages],*relief[MeshImages];
@@ -247,12 +247,99 @@ DEV Skin skinLine(const Mooring& c,const Hit& h,float3 p,float3 d,float width){
     if(dot3(k.n,d)>-.02f)k.n=unit(k.n-d*(dot3(k.n,d)+.06f));
     return k;
 }
+// Lumps of random size and how they slope: x is the height (-1 to 1), y z w its slope.
+DEV float4 crumbs(float3 p){
+    const float bx=floorf(p.x),by=floorf(p.y),bz=floorf(p.z),x=p.x-bx,y=p.y-by,z=p.z-bz;const int i=int(bx),j=int(by),k=int(bz);
+    auto h=[&](int a,int b,int c){return float(hashi(unsigned(i+a)*73856093u^unsigned(j+b)*19349663u^unsigned(k+c)*83492791u)&65535u)*(2.f/65535.f)-1.f;};
+    const float u=x*x*(3.f-2.f*x),v=y*y*(3.f-2.f*y),w=z*z*(3.f-2.f*z),du=6.f*x*(1.f-x),dv=6.f*y*(1.f-y),dw=6.f*z*(1.f-z);
+    const float a=h(0,0,0),b=h(1,0,0),c=h(0,1,0),d=h(1,1,0),e=h(0,0,1),f=h(1,0,1),g=h(0,1,1),l=h(1,1,1);
+    const float k1=b-a,k2=c-a,k3=e-a,k4=a-b-c+d,k5=a-c-e+g,k6=a-b-e+f,k7=-a+b+c-d+e-f-g+l;
+    return make_float4(a+k1*u+k2*v+k3*w+k4*u*v+k5*v*w+k6*w*u+k7*u*v*w,du*(k1+k4*v+k6*w+k7*v*w),dv*(k2+k5*w+k4*u+k7*w*u),dw*(k3+k6*u+k5*v+k7*u*v));
+}
+// From close by a sheet runs out of points. Four sizes of grain, from a thumb down to a grain of sand, carry on
+// where it ends. Each one shows only when a pixel is small enough for it.
+DEV void grit(Skin& k,int kind,float3 q,float width){
+    const float much=kind==KindRock?1.f:kind==KindHewn?.8f:kind==KindPlaster?.45f:kind==KindLawn?.5f:0.f;
+    if(much<=0.f||width>.07f)return;
+    const float often[4]={8.f,21.f,57.f,149.f},deep[4]={.0095f,.0046f,.0019f,.00065f},tint[4]={.13f,.17f,.20f,.16f};
+    const float c[4]={.80f,.36f,-.55f,.95f},s[4]={.60f,.933f,.835f,-.312f};
+    float3 g=make_float3(0.f,0.f,0.f);float light=1.f;
+    for(int i=0;i<4;i++){
+        const float show=ramp(.62f/often[i],.22f/often[i],width)*much*(i<2&&kind!=KindRock?.35f:1.f);
+        if(show<=0.f)continue;
+        // Every size has its own grain direction, so that no grid shows.
+        const float3 a=make_float3(c[i],0.f,s[i]),b=make_float3(s[i]*.6f,.8f,-c[i]*.6f),e=make_float3(-s[i]*.8f,.6f,c[i]*.8f);
+        const float4 h=crumbs(make_float3(dot3(q,a),dot3(q,b),dot3(q,e))*often[i]);
+        g=g+(a*h.y+b*h.z+e*h.w)*(show*deep[i]*often[i]);
+        light*=1.f+show*tint[i]*h.x*(i==2?1.f+.8f*h.x:1.f);
+    }
+    k.paint=k.paint*light;k.n=unit(k.n-(g-k.broad*dot3(g,k.broad)));
+}
+// Rain on a solid. First the pores fill and it gets dark, then a film makes it shine. On walls the water runs
+// down in threads, on flat stone it gathers in the hollows, and every drop that falls there leaves a ring.
+DEV void rainOn(const Shot& s,Skin& k,const SceneMesh& m,int kind,float high,float3 p,float width,int which,bool primary){
+    const Thirst w=thirstOf(kind);
+    const bool land=which==1||which==2;
+    // Wind drives it against one side, and what lies under a roof stays dry.
+    const float3 from=unit(make_float3(-s.rain.speed.x,30.f,-s.rain.speed.z));
+    const float up=k.broad.y,sky=land?ramp(.10f,.42f,k.open):.35f+.65f*k.open,hit=ramp(-.10f,.45f,dot3(k.broad,from));
+    float wet=s.rain.wet*sky*mixf(.45f+.40f*s.rain.pool,1.f,hit);   // after a while spray and runoff reach the lee side as well
+    if(wet<=0.f)return;
+    // Patches dry out first where the stone stands proud.
+    const float3 q=land?p-m.o:p;
+    const float rag=noise(p.x*1.7f+p.y*.9f,p.z*1.7f-p.y*.6f);
+    wet=__saturatef(wet*1.35f-.35f*(high>=0.f?high:rag)*(1.f-s.rain.wet)*2.f);
+    k.paint=soaked(k.paint,w.soaks*wet);
+    const float close=ramp(.09f,.02f,width);           // how much of the small things a pixel can still show
+    float film=w.film*wet,rough=mixf(k.rough,mixf(.42f,.15f,w.film)+.18f*rag*(1.f-.5f*s.rain.pool),film);
+    float3 n=k.n;
+    if(up<.75f&&w.film>.2f){
+        // Threads. side: along the wall, level.
+        const float3 side=unit(make_float3(k.broad.z,0.f,-k.broad.x+1e-4f));
+        const float x=dot3(q,side),steep=ramp(.75f,.35f,up)*ramp(-.45f,-.05f,up),fall=p.y+s.rain.past*(kind==KindPlaster?2.2f:5.5f);
+        auto thread=[&](float x){const float bend=.55f*(noise(x*.8f,p.y*.55f)-.5f);return .62f*noise((x+bend)*2.1f+3.f,fall*.22f)+.38f*noise((x+bend)*6.3f,fall*.55f+7.f);};
+        const float e=.05f,h=thread(x),run=ramp(.52f,.80f,h)*steep*wet*fminf(1.f,.35f+.65f*s.rain.amount);
+        if(run>0.f){
+            rough=mixf(rough,.09f,.85f*run);k.paint=soaked(k.paint,.35f*run);
+            if(close>0.f)n=unit(n-side*(fminf(3.f,fmaxf(-3.f,(thread(x+e)-h)/e))*.16f*run*close));
+        }
+    }
+    if(w.bead>0.f&&close>0.f&&primary){
+        // Drops that cling to paint and iron.
+        const float3 side=fabsf(up)<.9f?unit(make_float3(k.broad.z,0.f,-k.broad.x)):make_float3(1.f,0.f,0.f),along=make_float3(k.broad.y*side.z-k.broad.z*side.y,k.broad.z*side.x-k.broad.x*side.z,k.broad.x*side.y-k.broad.y*side.x);
+        const float a=dot3(q,side)*9.f,b=dot3(q,along)*9.f;const int i=int(floorf(a)),j=int(floorf(b));
+        const unsigned h=hashi(unsigned(i)*73856093u^unsigned(j)*19349663u);
+        if(float(h&255u)*(1.f/255.f)<.75f*wet*w.bead){
+            const float r=.13f+.27f*float(h>>8&255u)*(1.f/255.f),x=a-i-.5f-(.5f-r)*(float(h>>16&255u)*(1.f/128.f)-1.f),y=b-j-.5f-(.5f-r)*(float(h>>24)*(1.f/128.f)-1.f),d2=(x*x+y*y)/(r*r);
+            if(d2<1.f){const float c=close*ramp(.03f,.008f,width);n=unit(n+(side*x+along*y)*(c*.9f/r));rough=mixf(rough,.06f,c);}
+        }
+    }
+    if(up>.55f){
+        // Standing water: it fills the lowest spots first and its surface is level.
+        const float low=high>=0.f?high:.35f+.45f*noise(p.x*.9f+4.f,p.z*.9f)+.30f*(rag-.5f)*1.4f;
+        const float level=s.rain.pool*wet*(.24f+.33f*w.holds)+.10f*(noise(p.x*.55f,p.z*.55f+9.f)-.5f),pool=w.holds*ramp(-.02f,.055f,level-low-(1.f-up)*2.6f);
+        const float sheen=mixf(.35f,1.f,pool)*film;
+        n=unit(mix(n,k.broad,.30f*film));
+        if(pool>0.f){
+            n=unit(mix(n,make_float3(0.f,1.f,0.f),.94f*pool));rough=mixf(rough,.045f,pool);
+            k.paint=mix(k.paint,k.paint*make_float3(.62f,.66f,.62f),pool);
+        }
+        if(s.rain.amount>0.f&&width<.045f&&kind!=KindMan&&kind!=KindLawn){
+            // Rings in standing water, and a short dimple in the thin film on the stone between.
+            float lost;const float sx=land?1.25f:1.5f;
+            const float2 g=land?rainRings(s.rain,p.x*sx,p.z*sx,width*sx,lost):rainRings(s.rain,dot3(p-m.o,m.ax)*sx+40.f,dot3(p-m.o,m.az)*sx+40.f,width*sx,lost);
+            n=unit(n-(land?make_float3(g.x,0.f,g.y):m.ax*g.x+m.az*g.y)*(1.15f*sheen));
+        }
+    }
+    k.rough=rough;k.n=n;
+}
 // What a solid looks like where a ray met it. width is the size of a pixel there.
 template<class Waters> DEV Skin skinSolid(const Waters& f,const Shot& s,const Scene& c,const Hit& h,float3 p,float3 d,float width,bool primary){
     const int which=hitMesh(h),i=int(h.id&0xfffffffu);
     if(which==SceneMeshes)return skinLine(c.lines,h,p,d,width);
     const SceneMesh& m=c.m[which];
     const MeshTri& t=m.tri[i];const MeshCorner& e=m.corner[i];const MeshMaterial& a=m.mat[t.mat];
+    int kind=a.kind;float high=-1.f;                 // high: how far a spot stands out of its stone, if its sheet knows
     Skin k;
     k.p=p;k.width=width;k.foam=0.f;k.tone=1.f;k.lens=1.f;k.varX=k.varZ=1e-4f;k.solid=which+1;
     k.open=(e.open[0]*(1.f-h.u-h.v)+e.open[1]*h.u+e.open[2]*h.v)*(1.f/255.f);
@@ -272,7 +359,13 @@ template<class Waters> DEV Skin skinSolid(const Waters& f,const Shot& s,const Sc
         k.paint=k.paint*linearise(P);
         // The film look washes colours out. Give the boat its painted green back.
         if(aboard(which+1)&&which!=Man&&R.z<.5f){float g0=dot3(k.paint,make_float3(.21f,.72f,.07f));k.paint=make_float3(fmaxf(0.f,g0+(k.paint.x-g0)*1.55f),fmaxf(0.f,g0+(k.paint.y-g0)*1.55f),fmaxf(0.f,g0+(k.paint.z-g0)*1.55f))*.88f;}
-k.rough=a.rough*P.w;k.metal=a.metal*R.z;
+        k.rough=a.rough*P.w;k.metal=a.metal*R.z;
+        if(kind==KindHewn)high=R.w;
+        // Posts, rope and rings share the lawn's sheet with the flagstones, and the boat has iron fittings.
+        if(kind==KindLawn&&v<.2560f&&v>.0145f)kind=R.z>.02f?KindLantern:KindHewn;
+        if(kind==KindWood&&R.z>.5f)kind=KindLantern;
+        // On his sheet: his face and hands, and his boots.
+        if(kind==KindMan){if((u>.5f&&v<.5f)||(u>.5f&&u<.75f&&v>.75f))kind=KindOther;else if(u>.25f&&u<.5f&&v>.5f&&v<.75f)kind=KindSlate;}
         if(fabsf(det)>1e-12f){
             float q=1.f/det;
             float3 tu=unit(make_float3((t.e1.x*v2-t.e2.x*v1)*q,(t.e1.y*v2-t.e2.y*v1)*q,(t.e1.z*v2-t.e2.z*v1)*q));
@@ -298,6 +391,7 @@ k.rough=a.rough*P.w;k.metal=a.metal*R.z;
     if(dot3(face,d)>0.f){face=face*-1.f;n=n*-1.f;}
     if(dot3(n,d)>-.02f)n=unit(n-d*(dot3(n,d)+.06f));
     k.broad=face;k.n=n;
+    if(primary&&(which==1||which==2)){grit(k,kind,p-m.o,width);n=k.n;if(dot3(n,d)>-.02f)n=unit(n-d*(dot3(n,d)+.06f));k.n=n;}
     // Spray and passing waves keep everything near the waterline dark and shiny.
     if(k.glow==0.f){
         const bool ours=aboard(which+1);
@@ -332,21 +426,7 @@ k.rough=a.rough*P.w;k.metal=a.metal*R.z;
         }else{
         k.paint=k.paint*(1.f-.42f*wet);k.rough=mixf(k.rough,k.rough*.35f+.05f,wet);}
     }
-    if(s.rain.wet>0.f&&k.glow==0.f){
-        // Rain soaks what lies open to the sky: darker, and glossy where it lies flat.
-        // Wool soaks it up instead.
-        const float film=s.rain.wet*(.35f+.65f*k.open)*(.38f+.62f*__saturatef(k.broad.y*1.5f))*(which==Man?.6f:1.f);
-        const float pools=noise(p.x*2.1f+5.f,p.z*2.1f+p.y*1.3f);
-        k.paint=k.paint*(1.f-.48f*film);
-        k.rough=mixf(k.rough,(which==Man?.24f:.07f)+.22f*pools,.88f*film);
-        k.n=unit(mix(k.n,k.broad,.45f*film*__saturatef(k.broad.y)));
-        if(primary&&s.rain.amount>0.f&&k.broad.y>.55f&&width<.02f&&which!=Man){
-            // Rings in the water that stands on seats and floor.
-            float lost;const float3 r=p-m.o;
-            const float2 g=rainRings(s.rain,dot3(r,m.ax)*1.5f+40.f,dot3(r,m.az)*1.5f+40.f,width*1.5f,lost);
-            k.n=unit(k.n-(m.ax*g.x+m.az*g.y)*(.55f*film));
-        }
-    }
+    if(s.rain.wet>0.f&&k.glow==0.f)rainOn(s,k,m,kind,high,p,width,which,primary);
     k.rough=fminf(1.f,fmaxf(.05f,k.rough));
     return k;
 }
@@ -418,7 +498,7 @@ DEV float3 wasAt(const Scene& c,const Hit& h,float3 p){
 }
 // The old man. His skin follows his bones, then the tree of boxes around him
 // closes up again from the leaves to the root. Its layout never changes.
-struct Skeleton {float m[49*12];};
+struct Skeleton {float m[49*12];float second;};      // second: how much of the model's second shape shows
 DEV unsigned foldNormal(float3 v){
     const float l=fabsf(v.x)+fabsf(v.y)+fabsf(v.z);
     if(!(l>0.f))return 0u;
@@ -433,7 +513,7 @@ __global__ void bendSkin(Skeleton b,const MeshSkin* skin,float4* at,unsigned* no
     float m[12];
     for(int j=0;j<12;j++)m[j]=0.f;
     for(int k=0;k<4;k++)if(v.weight[k]){const float w=v.weight[k]*(1.f/255.f);const int o=12*v.bone[k];for(int j=0;j<12;j++)m[j]+=b.m[o+j]*w;}
-    const float3 p=v.p,n=openNormal(v.n);
+    const float3 p=mix(v.p,v.q,b.second),n=unit(mix(openNormal(v.n),openNormal(v.m),b.second));
     at[i]=make_float4(m[0]*p.x+m[1]*p.y+m[2]*p.z+m[3],m[4]*p.x+m[5]*p.y+m[6]*p.z+m[7],m[8]*p.x+m[9]*p.y+m[10]*p.z+m[11],0.f);
     normal[i]=foldNormal(make_float3(m[0]*n.x+m[1]*n.y+m[2]*n.z,m[4]*n.x+m[5]*n.y+m[6]*n.z,m[8]*n.x+m[9]*n.y+m[10]*n.z));
 }

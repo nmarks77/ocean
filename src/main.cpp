@@ -25,6 +25,7 @@ namespace Gdiplus {using std::min;using std::max;}   // its headers expect the o
 #include "sea.h"
 #include "boat.h"
 #include "keeper.h"
+#include "walk.h"
 #include "harbour.h"
 #include "listen.h"
 #include "speaker.h"
@@ -46,6 +47,7 @@ struct Options {
     bool bench=false,check=false,profile=false;
     bool tuned=false;         // the Optimization switch
     bool behind=false;float ahead=0,offing=0;bool tied=false,visit=false,late=false;    // offing: start this far out from the landing
+    int stroll=0;float trail=9;            // tests and films: he climbs out by himself and walks this many legs of the way to the door. trail: the camera's angle to his way
     float yaw=3.36f,pitch=-.12f,height0=4.8f;
     wstring report,shot,film;  // film: one JPEG after another in a single file, 60 a second
     SeaQuality look;
@@ -108,6 +110,9 @@ class App {
     float reach=26.f;                                     // the same, as far as the rock lets it
     sound::Synth synth;Listener ears;std::unique_ptr<Speaker> speaker;bool hearing=false;float realDt=1.f/60;   // hearing: somebody listens, or a film wants sound
     Harbour island;                                       // where it is, its rock, its water and its landing
+    int treads=0,treadOn=0;float tread=0;float3 treadAt{};      // his footsteps so far, and the last one
+    Walker walker;Ground ground;SeaPose manWas;           // the old man on his feet, the ground he knows, what his bones belonged to in the last picture
+    float onLand=0,casting=0,eyeLag=0;bool eased=false;int leg=0;       // onLand: the camera is with him, not with the boat. casting: how long you have pulled at the oars of a tied boat
 public:
     App(HINSTANCE i,const Options& o):inst(i),opt(o),yaw(o.yaw),pitch(o.pitch),lift(o.height0),storm(moods[o.mood].storm),hour(float(o.hour)),swing(float(o.look.sun)),range(o.range){}
     ~App(){
@@ -183,9 +188,66 @@ public:
     void lines(){
         if(!boat.ready||!land.on)return;
         const bool was=island.moored;island.lines(boat);
-        if(island.moored)say(L"Tied up.  E   cast off",4);else say(was?L"Cast off":L"There is nothing here to tie up to");
+        if(island.moored)say(keeper.ready?L"Tied up.  E   climb out.  Row to cast off":L"Tied up.  E   cast off",4);else say(was?L"Cast off":L"There is nothing here to tie up to");
+        casting=0;eased=false;
     }
-    void restart(){island.letGo();storm=moods[opt.mood].storm;seaReset(sea,storm);zone.fresh=island.patch.fresh=true;viewSurface(view,sea);fresh=true;say(L"New sea");}
+    // Where the boat lies, seen from the island.
+    Walker::Frame lying()const{return Walker::between(pose(),landPose());}
+    SeaPose landPose()const{SeaPose p=land;p.o=make_float3(float(island.x),SeaDepth+IslandHigh,float(island.z));return p;}
+    static constexpr double SeaLevel=-IslandHigh/MeshScale;
+    // One key for the next thing his hands would do: tie up, climb out, climb back in.
+    void hand(){
+        if(!boat.ready||!land.on)return;
+        if(walker.state==Walker::Ashore){
+            if(walker.boarding())return;
+            if(!island.moored||!walker.reach(ground,lying(),SeaLevel)){say(L"The boat is out of reach.  T   drop it again",4);return;}
+            if(walker.off(walker.edge())>4.5){say(L"Go back down to the boat first",3);return;}
+            walker.board();return;
+        }
+        if(walker.state!=Walker::Aboard)return;
+        if(!island.moored||!keeper.ready||!ground.ready()){lines();return;}
+        if(island.tie<.95f||!walker.reach(ground,lying(),SeaLevel)){say(L"Wait until the boat lies at the stones",3);return;}
+        climbOut();
+    }
+    void climbOut(){
+        if(opt.view==2){const SeaCamera c=camera();yaw=std::atan2(c.fwd[2],c.fwd[0]);pitch=std::asin(std::clamp(c.fwd[1],-1.f,1.f));}
+        if(opt.view==1)opt.view=0;
+        walker.leave();say(L"W A S D   walk       Shift   faster       E   back into the boat",5);
+    }
+    // A place on the island, in metres and Z up, as a place in the world.
+    static float3 onIsland(const SeaPose& p,pose::V a){
+        const float x=float(a.x*MeshScale),y=float(a.z*MeshScale),z=float(-a.y*MeshScale);
+        return make_float3(p.o.x+p.ax.x*x+p.ay.x*y+p.az.x*z,p.o.y+p.ax.y*x+p.ay.y*y+p.az.y*z,p.o.z+p.ax.z*x+p.ay.z*y+p.az.z*z);
+    }
+    pose::V toIsland(float3 d)const{return {double(d.x*land.ax.x+d.y*land.ax.y+d.z*land.ax.z),-double(d.x*land.az.x+d.y*land.az.y+d.z*land.az.z),double(d.y)};}     // a direction
+    // The old man on his feet, once per picture.
+    void walk(float wall,bool hands){
+        if(!walker.ashore()||!keeper.ready)return;
+        pose::V way{};bool hurry=false;
+        const pose::V ahead=toIsland(make_float3(std::cos(yaw),0,std::sin(yaw)));double face=std::atan2(ahead.y,ahead.x);
+        if(hands){
+            const float f=float(key['W'])-float(key['S']),r=float(key['D'])-float(key['A']),l=std::sqrt(f*f+r*r);
+            if(l>0){way=toIsland(make_float3((f*std::cos(yaw)-r*std::sin(yaw))/l,0,(f*std::sin(yaw)+r*std::cos(yaw))/l));hurry=key[VK_SHIFT];}
+        }
+        if(opt.stroll&&walker.state==Walker::Ashore&&leg<std::min(opt.stroll,8)){
+            static const double path[][2]={{-6.3,-9.9},{-4.6,-10.8},{-1.5,-11.4},{1.2,-11.1},{2.3,-10.4},{2.2,-8.6},{3.4,-6.},{5.9,-4.4}};
+            const double dx=path[leg][0]-walker.place.x,dy=path[leg][1]-walker.place.y,d=std::hypot(dx,dy);
+            if(d<.35)leg++;else way={dx/d,dy/d,0};
+            if(leg<std::min(opt.stroll,8)){face=std::atan2(dy,dx);const float w=float(face)+opt.trail*.0174533f;const float want=std::atan2(land.ax.z*std::cos(w)-land.az.z*std::sin(w),land.ax.x*std::cos(w)-land.az.x*std::sin(w));float off=want-yaw;off-=6.2831853f*std::rint(off/6.2831853f);yaw+=off*(1.f-std::exp(-wall*1.1f));}
+        }
+        walker.update(keeper,ground,lying(),way,hurry,face,SeaLevel,wall,opt.view==2);
+        if(walker.step.loud>0){treads++;tread=walker.step.loud;treadAt=onIsland(landPose(),walker.step.at);treadOn=walker.step.kind;}
+    }
+    // How far a camera behind him can go before it runs into rock or house.
+    float clearLand(const SeaPose& p,float3 from,float3 way,float most)const{
+        for(float d=1.f;d<most+1.2f;d+=.35f){
+            const float3 q=make_float3(from.x+way.x*d-p.o.x,from.y+way.y*d-p.o.y,from.z+way.z*d-p.o.z);const pose::V a=toIsland(q)*(1./MeshScale);
+            if(a.x<Ground::X0||a.y<Ground::Y0||a.x>Ground::X0+Ground::W*Ground::Cell||a.y>Ground::Y0+Ground::D*Ground::Cell)continue;
+            if(a.z<ground.at(a.x,a.y,.12)+.22||(ground.wall[ground.cell(a.x,a.y)]&&a.z<9))return std::max(2.2f,d-1.2f);
+        }
+        return most;
+    }
+    void restart(){island.letGo();walker=Walker();leg=0;storm=moods[opt.mood].storm;seaReset(sea,storm);zone.fresh=island.patch.fresh=true;viewSurface(view,sea);fresh=true;say(L"New sea");}
     void fullscreen(){
         full=!full;
         LONG style=GetWindowLongW(hwnd,GWL_STYLE);
@@ -209,7 +271,7 @@ public:
         case WM_LBUTTONDOWN:dragging=true;grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};SetCapture(hw);return 0;
         case WM_LBUTTONUP:dragging=false;ReleaseCapture();return 0;
         case WM_MOUSEMOVE:if(dragging){
-            if((opt.view==1||opt.view==2)&&boat.ready){aYaw-=(GET_X_LPARAM(b)-grab.x)*.0032f;aPitch=std::clamp(aPitch+(GET_Y_LPARAM(b)-grab.y)*.0032f,-1.3f,1.f);grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};return 0;}
+            if((opt.view==1||(opt.view==2&&!walker.ashore()))&&boat.ready){aYaw-=(GET_X_LPARAM(b)-grab.x)*.0032f;aPitch=std::clamp(aPitch+(GET_Y_LPARAM(b)-grab.y)*.0032f,-1.3f,1.f);grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};return 0;}
             yaw+=(GET_X_LPARAM(b)-grab.x)*-.0032f;pitch=std::clamp(pitch+(GET_Y_LPARAM(b)-grab.y)*.0032f,-1.35f,1.0f);
             grab={GET_X_LPARAM(b),GET_Y_LPARAM(b)};}return 0;
         case WM_MOUSEWHEEL:if(opt.view==0&&boat.ready){range=std::clamp(range*std::pow(1.12f,-GET_WHEEL_DELTA_WPARAM(a)/120.f),9.f,120.f);return 0;}
@@ -227,9 +289,9 @@ public:
                 case 'T':if(boat.ready){launch();say(L"Boat dropped");}break;
                 case 'F':if(boat.ready){fineWater(opt.fine==0?6:opt.fine==6?8:opt.fine==8?10:0);look(fineName());}break;
                 case 'O':optimize(!opt.tuned);look(opt.tuned?L"Optimization on":L"Optimization off");break;
-                case 'C':if(boat.ready){opt.view=(opt.view+1)%4;if(opt.view==2&&!keeper.ready)opt.view=3;aYaw=0;fresh=true;say(viewNames[opt.view]);}break;
+                case 'C':if(boat.ready){opt.view=(opt.view+1)%4;if(opt.view==1&&walker.ashore())opt.view=2;if(opt.view==2&&!keeper.ready)opt.view=3;aYaw=0;fresh=true;say(viewNames[opt.view]);}break;
                 case 'L':opt.hour=(opt.hour+1)%3;say(hourName());break;
-                case 'E':lines();break;
+                case 'E':hand();break;
                 case 'Z':opt.sound=!opt.sound;say(opt.sound?L"Sound on":L"Sound off");break;
                 case 'I':opt.gulls=!opt.gulls;say(!opt.gulls?L"Gulls off":opt.hour==2?L"Gulls on.  They sleep at night":storm>.85f?L"Gulls on.  They keep quiet in a storm":L"Gulls on.  Listen near the island");break;
                 case VK_OEM_MINUS:case VK_SUBTRACT:case VK_OEM_PLUS:case VK_ADD:
@@ -289,6 +351,7 @@ public:
                         k=meshLoad((dir/L"Island.glb").wstring(),decodePicture,4096);
         MeshModel man;boat.load(b);
         if(opt.man){man=meshLoad((dir/L"OldMan.glb").wstring(),decodePicture,4096);keeper.load(man,boat);meshBend(man,keeper.bones);}
+        if(opt.man)ground.build(k,l);
         const MeshModel* all[4]={&b,&l,&k,opt.man?&man:nullptr};models=modelsCreate(all);
         const float3* p=l.spot("Lamp_Centre");if(!p)throw std::runtime_error("Lighthouse.glb has no Lamp_Centre marker.");
         lampSpot=*p;
@@ -303,7 +366,7 @@ public:
         double x=boat.x,z=boat.z;
         if(first){x=camX;z=camZ;}else if(opt.view==3){x=camX+std::cos(yaw)*20;z=camZ+std::sin(yaw)*20;}
         if(land.on&&island.toRock(x,SeaDepth+2,z)<9){x=island.berthX()+14;z=island.berthZ();}      // not onto the rock
-        island.letGo();
+        island.letGo();walker=Walker();leg=0;manWas.on=false;
         boat.drop(x,island.crest(view,x,z,6.f)+(first?2.2f:4.5f),z,2.75f);
         if(first){seenX=boat.x;seenY=boat.y;seenZ=boat.z;if(opt.view==3){camX+=std::cos(yaw)*opt.ahead;camZ+=std::sin(yaw)*opt.ahead;}}
         if(first&&opt.tied){island.beside=true;lines();}
@@ -355,9 +418,9 @@ public:
                 std::wostringstream a;a<<std::fixed<<std::setprecision(0)<<fps<<L" fps    Optimization "<<(opt.tuned?L"on    ":L"off    ")<<std::setprecision(1)<<sea.count*1e-6<<L"M particles";
                 text(20,66,13,false,a.str(),205);
                 text(20,84,13,false,describe(opt.look,view.status),205);
-                if(boat.ready)text(20,103,13,false,wstring(viewNames[opt.view])+L"    "+fineName()+(boat.upright()<0?L"    Capsized! Press T":L""),205);
+                if(boat.ready)text(20,103,13,false,wstring(walker.ashore()&&opt.view==0?L"Following him":viewNames[opt.view])+L"    "+fineName()+(boat.upright()<0?L"    Capsized! Press T":L""),205);
                 text(20,114+k2,13,false,L"1 \u2013 5   calm to monster storm",205);
-                text(20,133+k2,13,false,boat.ready?L"W A S D   row       Shift   row harder       C   camera       E   tie up       T   drop the boat again       Drag   look       Scroll   distance":L"W A S D   move       Drag   look       Scroll   height",205);
+                text(20,133+k2,13,false,boat.ready?L"W A S D   row, walk       Shift   harder, faster       C   camera       E   tie up, climb out and in       T   drop the boat again       Drag   look       Scroll   distance":L"W A S D   move       Drag   look       Scroll   height",205);
                 text(20,152+k2,13,false,L"L   day, dusk, night       J   light from the side       X   surf       M   moon       K   clouds       G   fog       V   rain       Q   quality       R   new sea       Space   pause",205);
                 text(20,171+k2,13,false,L"P   path tracing       N   samples       B   bounces       [  ]   water clarity",205);
                 text(20,190+k2,13,false,L"U   DLSS mode       Y   Ray Reconstruction       F   fine water       O   optimization",205);
@@ -376,15 +439,24 @@ public:
         if(boat.ready&&opt.view<3){
             // Trail the boat smoothly, over the wave tops.
             float k=1.f-std::exp(-t*7.f);if(fresh)k=1;
-            seenX+=(boat.x-seenX)*k;seenY+=(boat.y-seenY)*(1.f-std::exp(-t*(fresh?1e3f:3.f)));seenZ+=(boat.z-seenZ)*k;
+            const bool his=walker.ashore()&&opt.view!=1;onLand+=((his?1.f:0.f)-onLand)*(1.f-std::exp(-t*1.6f));if(fresh)onLand=his?1.f:0.f;
+            const float3 man=his?onIsland(landPose(),walker.at):make_float3(0,0,0);
+            const double tx=his?man.x:boat.x,ty=his?man.y-1.1:boat.y,tz=his?man.z:boat.z;
+            seenX+=(tx-seenX)*k;seenY+=(ty-seenY)*(1.f-std::exp(-t*(fresh?1e3f:his?5.f:3.f)));seenZ+=(tz-seenZ)*k;
             keepNear();
-            if(opt.view>0){camX=boat.x;camZ=boat.z;eyeY=float(boat.y);return;}
+            if(opt.view>0){camX=his?tx:boat.x;camZ=his?tz:boat.z;eyeY=float(his?man.y+3:boat.y);return;}
+            if(his&&walker.state==Walker::Ashore&&!dragging&&!opt.stroll&&walker.speed>.2&&(key['A']||key['D'])){
+                // The view comes round with him while you steer.
+                const double h=walker.heading;const float want=float(std::atan2(land.ax.z*std::cos(h)-land.az.z*std::sin(h),land.ax.x*std::cos(h)-land.az.x*std::sin(h)));float off=want-yaw;off-=6.2831853f*std::rint(off/6.2831853f);
+                yaw+=std::clamp(off,-1.f,1.f)*t*.9f;
+            }
             // It comes closer where the rock is in the way.
-            const float cp=std::cos(pitch),up=.20f-std::sin(pitch),room=island.clear(seenX,seenY+2.6,seenZ,make_float3(-std::cos(yaw)*cp,up,-std::sin(yaw)*cp),range);
+            const float cp=std::cos(pitch),up=.20f-std::sin(pitch),away=range*(1.f-.48f*onLand),room=std::min(his&&ground.ready()?away:island.clear(seenX,seenY+2.6,seenZ,make_float3(-std::cos(yaw)*cp,up,-std::sin(yaw)*cp),away),
+                                                                        his&&ground.ready()?clearLand(landPose(),make_float3(float(seenX),float(seenY)+2.6f,float(seenZ)),make_float3(-std::cos(yaw)*cp,up,-std::sin(yaw)*cp),away):away);
             reach=fresh?room:reach+(room-reach)*(1.f-std::exp(-t*(room<reach?14.f:2.2f)));
             camX=seenX-std::cos(yaw)*cp*reach;camZ=seenZ-std::sin(yaw)*cp*reach;
             float want=float(seenY)+2.6f+up*reach,floor=island.crest(view,camX,camZ,3.f)+1.2f;
-            want=std::max(want,floor);eyeY=fresh?want:eyeY+(want-eyeY)*(1.f-std::exp(-t*5.f));eyeY=std::max(eyeY,floor-.4f);
+            want=std::max(want,floor);eyeY=fresh?want:eyeY+(want-eyeY)*(1.f-std::exp(-t*(his?11.f:5.f)));eyeY=std::max(eyeY,floor-.4f);
             if(paused&&std::abs(want-eyeY)<.01f)eyeY=want;
             return;
         }
@@ -417,6 +489,13 @@ public:
     }
     SeaCamera camera()const{
         SeaCamera c;
+        if(boat.ready&&opt.view==2&&walker.ashore()){
+            // His own eyes. They ride a little calmer than his head.
+            const float a=std::cos(yaw),b=std::sin(yaw),p=std::cos(pitch),q=std::sin(pitch);
+            const float fw[]={a*p,q,b*p},r[]={-b,0,a},u[]={-a*q,p,-b*q};for(int i=0;i<3;i++){c.fwd[i]=fw[i];c.right[i]=r[i];c.up[i]=u[i];}
+            const SeaPose l=landPose();const float3 e=make_float3(l.o.x+l.ax.x*walker.eye.x+l.ay.x*(walker.eye.y+eyeLag)+l.az.x*walker.eye.z,l.o.y+walker.eye.y+eyeLag,l.o.z+l.ax.z*walker.eye.x+l.az.z*walker.eye.z);
+            c.eye[0]=e.x+a*.35f;c.eye[1]=e.y;c.eye[2]=e.z+b*.35f;c.focus=.62f*opt.lens*std::max(float(w),h*1.6f);return c;
+        }
         if(boat.ready&&(opt.view==1||opt.view==2)){
             // Seated, across from the old man or in his place. The head follows about half of the rolling.
             SeaPose p=pose();auto unit=[](float3 v){float l=1.f/std::sqrt(v.x*v.x+v.y*v.y+v.z*v.z);return make_float3(v.x*l,v.y*l,v.z*l);};
@@ -492,9 +571,15 @@ public:
             // The forcing changes over a few seconds, like a squall arriving.
             storm+=(moods[opt.mood].storm-storm)*(1.f-std::exp(-wall*.8f));seaStorm(sea,storm);
             if(boat.ready){
-                const bool hands=opt.view<3;
+                const bool hands=opt.view<3&&walker.state==Walker::Aboard;
                 float ahead=hands?float(key['W'])-float(key['S']):0.f,turn=hands?float(key['D'])-float(key['A']):0.f;
                 if(opt.visit&&land.on)island.visit(boat,ahead,turn);
+                if(island.moored&&hands){
+                    // Leaning into the oars for a moment casts off. Not with the stroke that brought him here.
+                    const bool pulls=ahead!=0||turn!=0;if(!pulls)eased=true;
+                    casting=pulls&&eased?casting+wall:0.f;if(casting>.7f&&keeper.ready){island.lines(boat);say(L"Cast off");casting=0;}
+                }
+                if(opt.stroll&&!walker.ashore()&&island.moored&&island.tie>=1&&!leg&&walker.reach(ground,lying(),SeaLevel))climbOut();
                 boat.row(island.moored?0.f:ahead+opt.row,island.moored?0.f:turn+opt.turn,hands&&key[VK_SHIFT]);
                 const auto coast=islandWater(wall);
                 if(land.on&&island.work(boat,wall))say(L"E   tie up at the landing",4);
@@ -506,7 +591,8 @@ public:
             viewSurface(view,sea,zone.impl?&zone:nullptr);clock+=wall;
             if(clock>7200.f)clock=0;
         }
-        if(keeper.ready)keeper.update(boat,step?wall:0.f,opt.view==2);
+        if(keeper.ready&&walker.state!=Walker::Ashore)keeper.update(boat,step?wall:0.f,opt.view==2);
+        if(step){const double was=walker.eye.y;walk(wall,opt.view<3);const float up=float(walker.eye.y-was);eyeLag=std::fabs(up)>2.f?0.f:std::clamp((eyeLag-up*.55f)*std::exp(-wall*9.f),-.5f,.5f);}
         moveCamera(wall);
         if(timed){cudaDeviceSynchronize();physicsMs=(now()-a)*1000;a=now();}
         SeaFrame f;f.w=w;f.h=h;f.cam=camera();f.prev=fresh?f.cam:last;f.time=clock;f.storm=storm;f.hour=hour;f.swing=swing;f.reset=fresh;f.index=frame++;
@@ -514,7 +600,8 @@ public:
             f.models=models;f.boat=pose();f.boat0=fresh?f.boat:boatWas;boatWas=f.boat;f.zone=zone.impl?&zone:nullptr;f.keeper=keeper.ready?keeper.bones:nullptr;
             f.lines=island.ropes(f.boat,f.line);
             for(int k=0;k<2;k++){f.oar[k]=oarPose(k);f.oar0[k]=fresh?f.oar[k]:oarWas[k];oarWas[k]=f.oar[k];}
-            land.o=make_float3(float(island.x),SeaDepth+IslandHigh,float(island.z));f.land=land;
+            land=landPose();f.land=land;
+            f.man=walker.ashore()?land:f.boat;f.man0=fresh||!manWas.on?f.man:manWas;manWas=f.man;f.stands=walker.stands;
             f.lamp=make_float3(land.o.x+land.ax.x*lampSpot.x+land.az.x*lampSpot.z,land.o.y+lampSpot.y,land.o.z+land.ax.z*lampSpot.x+land.az.z*lampSpot.z);
         }
         f.look=opt.look;f.delta=step?wall:0.f;
@@ -532,6 +619,7 @@ public:
             const SeaCamera& c=f.cam;
             sound::Frame g=ears.gather(sea,zone.impl?&zone:nullptr,island,boat,view,f.boat,make_float3(c.eye[0],c.eye[1],c.eye[2]),make_float3(c.right[0],c.right[1],c.right[2]),make_float3(c.fwd[0],c.fwd[1],c.fwd[2]),storm,opt.look.rain*.5f,opt.view==1||opt.view==2,wall,
                 opt.gulls&&models?(hour<1?1.f-.3f*hour:.7f*std::max(0.f,2.f-hour)):0.f);        // by day most of all, at night they sleep
+            g.steps=treads;g.foot=Listener::metres(treadAt.x,treadAt.y,treadAt.z);g.tread=tread;g.under=treadOn;
             g.wall=realDt;synth.feed(g);      // when the sea runs slower than the clock, so do the strokes, but not the pitch of the sound
         }
         last=f.cam;fresh=false;
@@ -588,7 +676,7 @@ public:
         double mean=0;for(double a:all)mean+=a;mean/=all.size();
         auto h0=seaHealth(sea);
         cudaDeviceProp d{};cudaGetDeviceProperties(&d,0);
-        log<<"Ocean 2.4    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
+        log<<"Ocean 2.5    "<<d.name<<"    "<<w<<" x "<<h<<"    quality "<<sea.R<<"    storm "<<moods[opt.mood].storm<<"    "<<fs::path(hours[opt.hour]).string()<<"\n"
            <<fs::path(describe(opt.look,view.status)).string()<<"\n"<<"Optimization "<<(opt.tuned?"on":"off")<<"\n"
            <<sea.count<<" particles    "<<(seaBytes(sea)+seaBytes(zone)+seaBytes(island.patch)+viewBytes(view)+modelsBytes(models))/1048576.<<" MiB\n"
            <<"Mean ms    water and surface "<<physics/opt.frames<<"    drawing "<<draw/opt.frames<<"    frame "<<mean<<"    p95 "<<all[size_t(all.size()*.95)]<<"\n"
@@ -817,6 +905,40 @@ public:
             if(!island.moored&&(sea==1||(sea==2&&left>from+5)))wrong("He cannot row to the landing");
             island.letGo();
         }
+        // Out of the boat, up to the door, back down and into the boat again, in a swell and in rain.
+        if(models&&boat.ready&&keeper.ready&&island.open)for(int run=0;run<2;run++){
+            opt.look=SeaQuality{};opt.look.surf=1;opt.look.dlss=1;opt.look.rain=run*2;opt.view=run*2;optimize(true);mood(run?3:1);restart();
+            boat.drop(island.berthX(),view.look.peak+2,island.berthZ(),3.14159265f);fresh=true;zone.fresh=true;
+            for(int i=0;i<240;i++)show(tick(1.f/60,false));
+            if(!island.moored)lines();
+            for(int i=0;i<1200&&(island.tie<1||!walker.reach(ground,lying(),SeaLevel));i++)show(tick(1.f/60,false));
+            leg=0;const int before=treads;int i=0;double worst=0,high=-99;bool sane=true;pose::V was{};float rise=0;
+            auto look=[&]{
+                const pose::V a=walker.at;sane=sane&&std::isfinite(a.x+a.y+a.z+walker.eye.x+walker.eye.y+walker.eye.z);
+                if(walker.state==Walker::Ashore){if(rise>0)worst=std::max(worst,std::sqrt((a.x-was.x)*(a.x-was.x)+(a.y-was.y)*(a.y-was.y)+(a.z-was.z)*(a.z-was.z))*60);was=a;rise=1;high=std::max(high,a.z);}else rise=0;
+            };
+            climbOut();opt.stroll=8;
+            for(;i<5400&&leg<8;i++){show(tick(1.f/60,i%30==29));look();}
+            const double door=std::hypot(walker.place.x-5.9,walker.place.y+4.4);const int up=treads-before;
+            opt.stroll=0;if(leg>=8)for(leg=0;leg<8;){                                    // the same way back
+                static const double path[][2]={{5.9,-4.4},{3.4,-6.},{2.2,-8.6},{2.3,-10.4},{1.2,-11.1},{-1.5,-11.4},{-4.6,-10.8},{-6.3,-9.9}};
+                const double dx=path[leg][0]-walker.place.x,dy=path[leg][1]-walker.place.y;
+                if(std::hypot(dx,dy)<.35){leg++;continue;}
+                if(++i>10800)break;
+                const float3 to=onIsland(landPose(),{path[leg][0],path[leg][1],0}),from=onIsland(landPose(),{walker.place.x,walker.place.y,0});yaw=std::atan2(to.z-from.z,to.x-from.x);
+                key['W']=true;show(tick(1.f/60,i%30==29));look();
+            }
+            key['W']=false;leg=0;const bool down=walker.off(walker.edge())<4.5;
+            for(int k=0;k<1200&&!walker.reach(ground,lying(),SeaLevel);k++)show(tick(1.f/60,false));
+            hand();for(int k=0;k<1500&&walker.ashore();k++,i++)show(tick(1.f/60,false));
+            log<<"on foot, storm "<<moods[run?3:1].storm<<(run?", rain":"")<<"    door missed by "<<door<<" m, highest "<<high<<" m, "<<up<<" steps up, "<<treads-before-up<<" down, fastest "<<worst<<" m/s"
+               <<(walker.ashore()?", still ashore":", back in the boat")<<" after "<<i/60.<<" s"<<std::endl;
+            if(!sane||worst>4)wrong("The old man jumped");
+            if(door>.6||up<25)wrong("He did not get to the door");
+            if(!down)wrong("He did not get back to the landing");
+            if(walker.ashore())wrong("He did not get back into the boat");
+            verify("after the walk");walker=Walker();island.letGo();
+        }
         opt.view=3;opt.tuned=false;mood(2);
         if(opt.late){log<<(bad?"There were problems.":"The island passed.")<<std::endl;return bad?1:0;}
         // The moon with and without clouds, alone and with all the weather there is.
@@ -877,6 +999,8 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,PWSTR,int){
             else if(k==L"--near")o.offing=std::max(4.f,std::stof(next()));     // start this far out from the landing
             else if(k==L"--tied"){o.offing=std::max(o.offing,6.f);o.tied=true;}      // tied up there
             else if(k==L"--visit")o.visit=true;      // he rows to the landing by himself
+            else if(k==L"--stroll"){o.stroll=std::clamp(std::stoi(next()),1,8);}      // and climbs out there and walks
+            else if(k==L"--trail")o.trail=std::stof(next());
             else if(k==L"--behind"){o.behind=true;o.yaw-=3.14159265f;}      // start on the side where the waves hit the rock
             else if(k==L"--surf")o.look.surf=std::clamp(std::stoi(next()),0,4);
             else if(k==L"--moon")o.look.moon=std::clamp(std::stoi(next()),0,2);

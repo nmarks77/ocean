@@ -1,7 +1,9 @@
 // Rain: what it does to surfaces, and the wind that carries it.
 struct Fall {
     float amount;                 // 0 none, 1 light, 2 downpour
-    float wet;                    // how soaked wood and stone are, 0 to 1
+    float wet;                    // how wet everything is, 0 to 1: a few seconds after the first drops
+    float pool;                   // how full hollows stand with water, 0 to 1. Takes a minute, and longer to dry
+    float past;                   // seconds of rain so far, for water that runs down
     float time;                   // seconds
     float3 speed;                 // wind of this moment, units per second
     float3 ride;                  // speed of the camera
@@ -34,6 +36,26 @@ DEV float2 rainRings(const Fall& r,float x,float z,float wide,float& lost){
         g.x+=slope*seen*dx/q;g.y+=slope*seen*dz/q;
     }
     return g;
+}
+// What rain does to a solid, by what it is made of.
+struct Thirst {float soaks,film,holds,bead;};         // darkens like cloth or stone, gets glossy, keeps puddles, carries drops
+DEV Thirst thirstOf(int kind){
+    switch(kind){
+        case KindRock:return {.80f,.75f,.55f,0.f};
+        case KindHewn:return {.88f,.85f,1.f,0.f};
+        case KindLawn:return {.45f,.35f,.25f,0.f};
+        case KindPlaster:return {.85f,.45f,0.f,.25f};
+        case KindSlate:return {.55f,1.f,.15f,0.f};
+        case KindLantern:return {.05f,.9f,0.f,1.f};
+        case KindWood:return {.55f,.9f,.75f,.35f};
+        case KindMan:return {.95f,.18f,0.f,0.f};
+        default:return {.12f,.8f,0.f,.6f};
+    }
+}
+// A colour with water in its pores: light bounces around inside and comes out darker (after Lekner and Dorf).
+DEV float3 soaked(float3 c,float much){
+    auto w=[](float a){return .47f*a/(1.f-.53f*fminf(a,.95f));};
+    return mix(c,make_float3(w(c.x),w(c.y),w(c.z)),much);
 }
 // Eddies in the wind. They carry a drop off its straight course; pace is how it
 // moves on that course. Returns the offset and adds the extra speed.

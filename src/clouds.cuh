@@ -259,8 +259,9 @@ DEV float spindrift(const Air& s,float3 p){
     return q*q*expf(-h*(1.f/9.f));
 }
 // Its banks drift with the wind.
-DEV float mistAt(const Air& s,float3 p,float far=0.f){
-    const float rain=far>RainDeep?0.f:s.rain>0.f?rainThick(s)*(.10f+mixf(1.9f,3.6f,fminf(1.f,s.gale))*sheetAt(s,p)*sheetAt(s,p)+s.gale*6.5f*spindrift(s,p)):0.f;
+// far: how far away the eye is. Within some ten metres rain hides next to nothing.
+DEV float mistAt(const Air& s,float3 p,float far=300.f){
+    const float rain=far>RainDeep?0.f:s.rain>0.f?mixf(.08f,1.f,ramp(14.f,150.f,far))*rainThick(s)*(.10f+mixf(1.9f,3.6f,fminf(1.f,s.gale))*sheetAt(s,p)*sheetAt(s,p)+s.gale*6.5f*spindrift(s,p)):0.f;
     if(s.mist<=0.f)return rain;
     const float h=p.y-SeaDepth,H=mistHigh(s),w=s.drift*4.f;
     const float a=swirl(s.shape,ShapeN,(p.x+w)*(1.f/620.f),h*(1.f/360.f)+s.drift*.0021f,(p.z+w*.35f)*(1.f/620.f));

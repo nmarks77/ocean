@@ -33,15 +33,16 @@ inline RockGrid rockGrid(const MeshModel& m,float base,float3 ax,float3 az){
     o.x=.5f*(lo[0]+hi[0]);o.z=.5f*(lo[1]+hi[1]);
     std::vector<unsigned char> v(layer*H,0);
     const float fx=o.x-.5f*PatchL,fz=o.z-.5f*PatchL;
-    for(const MeshTri& t:m.tris){
+    for(size_t which=0;which<m.tris.size();which++){
+        const MeshTri& t=m.tris[which];
         const float3 a=corner(t,0),b=corner(t,1),c=corner(t,2);
         const float y0=std::min({a.y,b.y,c.y})+base,y1=std::max({a.y,b.y,c.y})+base;if(y1<0||y0>PatchH)continue;
-        // Blades of grass and weed are too thin to stop water.
+        // Blades of grass and weed are too thin to stop water. The hewn stones are small pieces all over, and all of them count.
         const float3 e1=make_float3(b.x-a.x,b.y-a.y,b.z-a.z),e2=make_float3(c.x-a.x,c.y-a.y,c.z-a.z);
         const float3 n=make_float3(e1.y*e2.z-e1.z*e2.y,e1.z*e2.x-e1.x*e2.z,e1.x*e2.y-e1.y*e2.x);
         auto len=[](float3 q){return std::sqrt(q.x*q.x+q.y*q.y+q.z*q.z);};
         const float3 e3=make_float3(c.x-b.x,c.y-b.y,c.z-b.z);const float most=std::max({len(e1),len(e2),len(e3)}),area=len(n);
-        if(area/std::fmax(most,1e-6f)<.13f&&most<2.6f)continue;
+        if(area/std::fmax(most,1e-6f)<.13f&&most<2.6f&&m.mats[t.mat].kind!=KindHewn)continue;
         const int q=std::max(1,int(std::ceil(most/(.42f*s))));
         for(int i=0;i<=q;i++)for(int j=0;j<=q-i;j++){
             const float u=float(i)/q,w=float(j)/q;

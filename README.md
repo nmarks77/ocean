@@ -1,6 +1,6 @@
 # Ocean
 
-Row an old man and his wooden boat through an endless storm to his lighthouse, and tie up at the landing. Every wave near you is simulated water, not an animated surface. The hull floats on the water pressure, the oar blades push the water, and that push is what moves the boat and leaves the wake.
+Row an old man and his wooden boat through an endless storm to his lighthouse, tie up at the landing, and walk up the steps to the door. Every wave near you is simulated water, not an animated surface. The hull floats on the water pressure, the oar blades push the water, and that push is what moves the boat and leaves the wake.
 
 **Engine: none. It's CUDA.** The water, the boat physics, the light and the sound are written from scratch. NVIDIA's DLSS sharpens the picture.
 
@@ -20,6 +20,7 @@ Row an old man and his wooden boat through an endless storm to his lighthouse, a
 
 | | |
 | --- | --- |
+| ![The old man stands on the landing in the sun, between worn stone steps and his green rowboat. White cloud towers line the horizon.](docs/ashore.jpg) | ![Wide stone steps in the rain, seen from up close. Water stands in the hollows of the top step and the stone is dark and glossy.](docs/wet_steps.jpg) |
 | ![The boat lies tied up at the landing by day. The old man sits in it below a long flight of steps, the cottage and the foot of the lighthouse.](docs/landing_day.jpg) | ![Tied up at golden hour. A wave bends around the rocks behind the bow, in front of glowing cloud towers.](docs/landing_dusk.jpg) |
 | ![In a storm the boat lies in calm water behind the rock while waves break white on the boulders to the left.](docs/landing_storm.jpg) | ![He rests with lifted oars and looks out over the sea.](docs/rest.jpg) |
 | ![Golden light from the side falls on the cliff, the cottage and the landing steps. Surf breaks against the wall below.](docs/surf_dusk.jpg) | ![He rows in golden light towards a breaking wave. The lit lighthouse stands on its island behind it.](docs/rowing_dusk.jpg) |
@@ -54,8 +55,8 @@ The build puts the models and the DLSS runtime files beside `Ocean.exe`.
 
 | Key | Action |
 | --- | --- |
-| **W A S D** | Row: ahead (where the bow points), turn, back. **W** with **A** or **D** rows on one side only. Hold **Shift** to pull as hard as he can. In the free camera, move over the water, right up to the island |
-| **E** | Tie up when you are close to the landing, and cast off |
+| **W A S D** | Row: ahead (where the bow points), turn, back. **W** with **A** or **D** rows on one side only. Hold **Shift** to pull as hard as he can. On foot, walk where the camera looks, faster with **Shift**. In the free camera, move over the water, right up to the island |
+| **E** | Tie up when you are close to the landing. Once the boat lies at the stones, climb out. Back at the boat, get in again. Rowing casts off |
 | **1** to **5** | Calm, Swell, Rough, Storm, Monster storm |
 | **L** | Gray day, Dusk, Night |
 | **K** | Clouds: off, a layer of clouds, or Extreme: cloud towers on the horizon, a real sun and lightning |
@@ -122,12 +123,14 @@ Optimization starts off. Press **O** to switch it on. It keeps the fine water on
 - **The foam** near the boat is bubbles inside the water that light passes through.
 - **The clouds** are a ray-marched layer between about 600 and 2200 m, lit by the sun or moon. Stronger storms close the sky. They are painted into a map of the whole sky, a sixteenth of it per frame. Water reflections and daylight read the same map, so clouds cost little.
 - **The Extreme clouds** are towers up to 10 km high, 25 to 45 km away. They are piled up once from about 400,000 balls, and billows are carved out of them while rays walk through. The air has its own colour: blue light scatters out of it first, so a low sun turns red and the tops still glow after it has set. By day the sun lights the boat directly. From a rough sea upwards a dark ceiling moves in overhead, open towards the lighthouse, and from dusk on lightning goes off inside the towers. See Schneider and Vos, [The Real-time Volumetric Cloudscapes of Horizon Zero Dawn](https://www.guerrilla-games.com/read/the-real-time-volumetric-cloudscapes-of-horizon-zero-dawn), and Hillaire, [A Scalable and Production Ready Sky and Atmosphere Rendering Technique](https://doi.org/10.1111/cgf.14050).
-- **The island** is photoscanned rock: a real sea cliff, bent into a closed shore. The boulders take their shape and surface from the same scan. The tide line, barnacles, seaweed, grass, steps and landing are generated on top. The lighthouse and cottage are modelled and weathered in code.
+- **The island** is photoscanned rock: a real sea cliff, bent into a closed shore. The boulders take their shape and surface from the same scan. The tide line, barnacles, seaweed and grass are generated on top, and so are the steps and the landing: cut stone, block by block, with worn edges, chisel marks and moss in the joints. The lighthouse and cottage are modelled and weathered in code.
 - **The surf** comes in two kinds. The simple one runs a small flat wave solver around the outline of the rock: waves pile up in the bays, slap against the cliff and lie calmer behind it, with foam, spray and wet stone on top. The real one puts the same particle water as the rest of the sea around the island, with the scanned rock standing in it. Waves bend around the boulders, run up the stone and fall back into the next one. The landing is on the sheltered side, so the big hits are at the back.
 - **The landing** is in reach. About 50 m out the water around the island wakes up, whatever the surf setting. Once the boat is well inside, that water carries it and feeds the fine water around it, because the open sea knows nothing of the rock. Wood and stone touch at some two hundred points of the hull, where they push apart and rub. He pulls an oar in where there is no room for it, and two lines haul the boat alongside and hold it while it rises and falls.
+- **On foot** he stands up, turns round and steps over the bench and the rail onto the stones. From there you can walk up the steps and across the grass to the door. Each boot looks for a spot where the whole sole finds stone, and his knees and hips follow the boots. Rock, walls and water stop him.
 - **The fog** lies on the water and drifts in banks. The lighthouse beams show up where they cross it.
 - **The moon** stands to the left of the lighthouse, or off to the side. Clouds drift across it, glow at their edges and dim its light on the sea. It lights the foam, wood, fog and rain, and leaves a glittering path on the waves.
-- **The rain** follows the wind, which gusts, turns and swirls. It crosses the sea in sheets and blows harder in a stronger storm. Wood and stone get dark and glossy when wet.
+- **The rain** follows the wind, which gusts, turns and swirls. It crosses the sea in sheets and blows harder in a stronger storm.
+- **Wet things** soak up rain and spray, each in its own way. Rough stone and plaster turn darker, slate and paint begin to shine, grass gets glossy, and wool goes dark and stays dull. Water collects in the worn hollows of the steps, where drops draw rings, and runs down walls in threads. Drops that hit something hard splash, and each splash is found with its own ray. When the rain stops, the joints and hollows dry last.
 - **The sound** listens to the simulation. The water solver reports where water breaks into spray and how hard, and you hear that from sixteen directions around your ears. Bubbles ring at the pitch their size gives them. Oars splash when a blade really meets the water, the hull slaps and creaks, ropes groan while they stretch, and the wind follows the gusts that bend the rain. In a rough sea or worse, thunder follows each flash, as late as its distance asks for. Rain and thunder are shaped after measurements of real recordings, but none is played. It takes about a twentieth of one processor core and about 0.1 ms per frame on the graphics card.
 - **The gulls** circle the lighthouse, and you hear them from about 90 m away. Pitch, overtones and rhythm follow measurements of real herring gulls. They are busy by day, sleep at night and sit out a storm.
 - **The renderer** marches rays through the 3-D water. The optional path tracer reuses samples between pixels and frames. See Lin et al., [Generalized Resampled Importance Sampling](https://research.nvidia.com/labs/rtr/publication/lin2022generalized/).
@@ -138,7 +141,9 @@ Optimization starts off. Press **O** to switch it on. It keeps the fine water on
 - The wake fades when it leaves the 8 m square.
 - The old man's face does not move, and his coat follows his bones instead of the wind.
 - The torn pattern in thin foam and the finest wind ripples are drawn on top of the simulation.
-- You can tie up at the landing, but you cannot step ashore yet.
+- His walk is a first version and still a little stiff. In a sharp turn his legs can pass through each other.
+- He cannot open the door, fall or swim yet, and waves do not reach for him on land.
+- Puddles do not run over or flow, and he leaves no wet footprints.
 - When you row more than about 80 m away, the island comes along so that you can always find it.
 - In a full storm the waves can carry him off faster than he rows.
 - The boat never breaks on the rock and the lines never tear.
@@ -155,7 +160,7 @@ This is a visual simulation, not a tool for engineering or navigation.
 
 ## Models
 
-The game loads the `.glb` files in [models](models). They open in Blender with their textures. The boat and lighthouse also have a `.blend` with the separate parts, without textures. `Island.blend` is still the old rock from before 2.1. The old man has his skeleton and wears his seated coat. To change one, export it from Blender under the same name and build again. The boat needs a closed mesh with `Physics` in its name, the lighthouse needs an empty called `Lamp_Centre`, and the old man needs his bones under their present names. Textures must be square, 4096 or smaller, in powers of two.
+The game loads the `.glb` files in [models](models). They open in Blender with their textures. The boat and lighthouse also have a `.blend` with the separate parts, without textures. `Island.blend` is still the old rock from before 2.1. The old man has his skeleton and wears his seated coat. How it hangs when he stands is stored in the same file. To change one, export it from Blender under the same name and build again. The boat needs a closed mesh with `Physics` in its name, the lighthouse needs an empty called `Lamp_Centre`, and the old man needs his bones under their present names. Textures must be square, 4096 or smaller, in powers of two.
 
 ## Source guide
 
@@ -166,6 +171,7 @@ The game loads the `.glb` files in [models](models). They open in Blender with t
 - [harbour.h](src/harbour.h): the landing: which water carries the boat, and the lines that hold it.
 - [coupling.cuh](src/coupling.cuh), [hull.h](src/hull.h), [boat.h](src/boat.h): the hull, the oars, how they trade forces with the water, and wood on rock.
 - [keeper.h](src/keeper.h): the old man's skeleton, worked out from the oars.
+- [walk.h](src/walk.h): the old man on foot: the ground he can stand on, where his boots go, and the way out of the boat and back.
 - [view.cu](src/view.cu), [surface.cuh](src/surface.cuh), [shade.cuh](src/shade.cuh): the water surface and the fast renderer.
 - [clouds.cuh](src/clouds.cuh), [weather.h](src/weather.h): clouds, fog and their light.
 - [towers.h](src/towers.h), [towers.cuh](src/towers.cuh), [extreme.h](src/extreme.h): the Extreme clouds, their air and the lightning.
@@ -177,9 +183,9 @@ The game loads the `.glb` files in [models](models). They open in Blender with t
 - [dlss.cpp](src/dlss.cpp), [ngx.cpp](src/ngx.cpp): the DLSS adapter.
 - [timing.h](src/timing.h): times each stage for `--bench --profile`.
 
-`src\build\Ocean.exe --check --report check.txt` runs the built-in checks for every storm level, water quality and light setting, rows into the landing and ties up there. It takes about 15 minutes. Add `--late` for the island alone.
+`src\build\Ocean.exe --check --report check.txt` runs the built-in checks for every storm level, water quality and light setting, rows into the landing and ties up there, then sends him to the door and back into the boat. Allow at least 15 minutes. Add `--late` for the island alone.
 
-`src\build\Ocean.exe --bench --width 1920 --height 1080 --warmup 600 --frames 480 --film clip.mjpeg` films 8 seconds at 60 frames per second. The other options, such as `--extreme`, `--hour 1`, `--storm 4`, `--surf 1`, `--side` for light from the side or `--lens 2` for a longer lens, set the scene. `--view 3 --behind --ahead 130 --yaw .283` starts close to the side of the island where the waves hit. `--near 40` starts 10 m out from the landing, `--tied` starts tied up there, and `--visit` lets him row in by himself. The file is a row of JPEG pictures with the sound in a `.wav` beside it, which FFmpeg can turn into a video. `--silent` starts without sound, `--volume 0.5` at half volume and `--no-gulls` without gulls.
+`src\build\Ocean.exe --bench --width 1920 --height 1080 --warmup 600 --frames 480 --film clip.mjpeg` films 8 seconds at 60 frames per second. The other options, such as `--extreme`, `--hour 1`, `--storm 4`, `--surf 1`, `--side` for light from the side or `--lens 2` for a longer lens, set the scene. `--view 3 --behind --ahead 130 --yaw .283` starts close to the side of the island where the waves hit. `--near 40` starts 10 m out from the landing, `--tied` starts tied up there, `--visit` lets him row in by himself, and `--stroll 8` lets him climb out and walk to the door. The file is a row of JPEG pictures with the sound in a `.wav` beside it, which FFmpeg can turn into a video. `--silent` starts without sound, `--volume 0.5` at half volume and `--no-gulls` without gulls.
 
 ## License
 

@@ -40,6 +40,8 @@ struct SeaFrame {
     const Sea* zone=nullptr;  // fine water around the boat
     const Sea* patch=nullptr; // real surf at the island
     const float* keeper=nullptr;   // the old man's bones, see keeper.h
+    SeaPose man,man0;         // what his bones belong to when it is not the boat: the island. man0: in the last picture
+    float stands=0;           // 0 his coat as he sits, 1 as he stands
     float3 lamp{};            // where the light is, if there is land
     int lines=0;SeaLine line[2];   // how many ropes hold the boat, 0 or 2
     int still=0;              // pictures since anything last moved

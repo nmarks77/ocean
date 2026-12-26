@@ -1004,7 +1004,7 @@ struct State {
     Extreme extreme;                                  // the extreme clouds, empty until first used
     float moonSize=0.f;
     float moon=0.f;int moonWas=0;                     // how much of the moon is up
-    float rain=0.f,wet=0.f;                           // what falls now, and how soaked things are
+    float rain=0.f,wet=0.f,pool=0.f,past=0.f;bool dry=true;       // what falls now, how soaked things are, the water in hollows, seconds of rain. dry: never drawn
     Shore shore{};float4* shoreMap=nullptr;float2* shoreWet=nullptr;float* shoreRises=nullptr;   // the surf at the island
     int shoreNow=0;unsigned shoreSteps=0;
     float lean=0.f,gale=0.f;
@@ -1097,9 +1097,11 @@ void viewCreate(SeaView& v,int R){
     }catch(...){viewDestroy(v);throw;}
 }
 // Brings the old man into his new pose. Returns where his corners were before.
-static const float4* bend(SeaModels& k,const float* bones,bool reset){
+static const float4* bend(SeaModels& k,const float* bones,float second,bool reset){
     Body& b=k.body;const SceneMesh& m=k.m[Man];
-    Skeleton s;std::memcpy(&s,bones,sizeof s);
+    Skeleton s;std::memcpy(s.m,bones,sizeof s.m);s.second=second;
+    // A sphere around him wherever he is: from the middle of his body as far as he can reach.
+    const float x=0.f,y=3.75f,z=-.2f;k.ball[Man]=make_float4(s.m[0]*x+s.m[1]*y+s.m[2]*z+s.m[3],s.m[4]*x+s.m[5]*y+s.m[6]*z+s.m[7],s.m[8]*x+s.m[9]*y+s.m[10]*z+s.m[11],4.7f);
     if(!b.fresh&&!std::memcmp(&s,&b.last,sizeof s))return b.at[b.now];       // he did not move
     b.now^=1;b.last=s;
     bendSkin<<<blocks(b.corners),NT>>>(s,b.skin,b.at[b.now],b.normal,b.corners);
@@ -1124,7 +1126,7 @@ SeaModels* modelsCreate(const MeshModel* const given[4]){
                 const float x=t.a.x+e.x-c.x,y=t.a.y+e.y-c.y,z=t.a.z+e.z-c.z;far=std::fmax(far,x*x+y*y+z*z);
             }
             k->ball[i]=make_float4(c.x,c.y,c.z,std::sqrt(far)*1.001f+.01f);
-            if(a.images.size()>size_t(MeshImages))throw std::runtime_error("A model uses more than four texture sets.");
+            if(a.images.size()>size_t(MeshImages))throw std::runtime_error("A model uses more than five texture sets.");
             auto send=[&](auto*& to,const auto& from,const char* what){
                 using T=std::remove_const_t<std::remove_pointer_t<std::decay_t<decltype(to)>>>;
                 T* p=nullptr;alloc(k->bytes,p,from.size(),what);k->all.push_back(p);
@@ -1136,7 +1138,7 @@ SeaModels* modelsCreate(const MeshModel* const given[4]){
         }
         if(model[Man]){
             const MeshModel& a=*model[Man];Body& b=k->body;
-            if(a.skin.empty()||a.bones.size()!=sizeof(Skeleton)/48)throw std::runtime_error("The old man has no skeleton.");
+            if(a.skin.empty()||a.bones.size()!=sizeof(Skeleton::m)/48)throw std::runtime_error("The old man has no skeleton.");
             b.corners=int(a.skin.size());b.triangles=int(a.tris.size());
             // Children come after their parents, so one pass backwards finds how long each box has to wait.
             const int n=int(a.nodes.size());std::vector<int> wait(n,0),order;int most=0;
@@ -1150,7 +1152,6 @@ SeaModels* modelsCreate(const MeshModel* const given[4]){
             check(cudaMemcpy(b.skin,a.skin.data(),a.skin.size()*sizeof(MeshSkin),cudaMemcpyHostToDevice),"skin");
             check(cudaMemcpy(b.index,a.index.data(),a.index.size()*4,cudaMemcpyHostToDevice),"skin corners");
             check(cudaMemcpy(b.order,order.data(),order.size()*4,cudaMemcpyHostToDevice),"skin tree");
-            k->ball[Man].w+=.7f;                                                  // room to lean and reach
         }
         if(given[2]){
             const ShoreShape o=shoreShape(*given[2],-IslandHigh);
@@ -1656,7 +1657,13 @@ static Air airFor(State& s,const SeaFrame& r){
     const float pour=float(r.look.rain);
     s.rain=r.reset||r.delta<=0.f?pour:pour>s.rain?std::fmin(pour,s.rain+.02f):std::fmax(pour,s.rain-.02f);
     const float soak=std::fmin(1.f,s.rain);
-    s.wet=r.reset?soak:soak>s.wet?std::fmin(soak,s.wet+r.delta*.25f):std::fmax(soak,s.wet-r.delta*.05f);
+    // Stone is dark after a few seconds. Puddles need a minute, and stay longer.
+    if(s.dry){s.dry=false;s.wet=s.pool=soak;}
+    else{
+        s.wet=soak>s.wet?std::fmin(soak,s.wet+r.delta*(.08f+.10f*s.rain)):std::fmax(soak,s.wet-r.delta*.014f);
+        s.pool=soak>s.pool?std::fmin(soak,s.pool+r.delta*.018f*s.rain):std::fmax(soak,s.pool-r.delta*.008f);
+    }
+    s.past+=r.delta*std::fmin(1.f,s.rain+.25f*s.wet);if(s.past>3600.f)s.past-=3600.f;
     if(!r.look.clouds&&s.mist<=0.f&&s.rain<=0.f){s.painted=false;return Air{};}
     if(r.look.clouds!=2){s.extreme.shows=s.extreme.ready=false;s.extreme.painting=0;}
     const dim3 b(8,8,1);
@@ -1748,7 +1755,7 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
     v.air.wind=make_float3(.25f*fall.speed.x,0.f,.25f*fall.speed.z);
     if(s->extreme.shows&&v.air.bolts!=s->extreme.seen){v.air.bolts=s->extreme.seen;v.air.bolt=s->extreme.way;v.air.force=s->extreme.force[0];}
     c.air=airFor(*s,r);
-    c.rain=fall;c.rain.amount=s->rain;c.rain.wet=s->wet;
+    c.rain=fall;c.rain.amount=s->rain;c.rain.wet=s->wet;c.rain.pool=s->pool;c.rain.past=s->past;
     if(c.air.clouds){c.m.low=c.air.low;c.m.top=make_float3(.5f*(c.air.low.x+c.air.high.x),.5f*(c.air.low.y+c.air.high.y),.5f*(c.air.low.z+c.air.high.z));}
     c.moonDir=swung(MoonWay,turnOf(*s,r));c.veiled=swung(make_float3(-.8593f,.2350f,.4543f),turnOf(*s,r));
     if(s->moon>0.f&&r.hour>.55f){
@@ -1780,15 +1787,15 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
     Scene scene{};
     if(r.models){
         auto* k=r.models;
-        const SeaPose* pose[]={&r.boat,&r.land,&r.land,&r.oar[0],&r.oar[1],&r.boat};   // the old man's skin already sits in the boat
-        const SeaPose* was[]={&r.boat0,&r.land,&r.land,&r.oar0[0],&r.oar0[1],&r.boat0};
+        const SeaPose* pose[]={&r.boat,&r.land,&r.land,&r.oar[0],&r.oar[1],r.man.on?&r.man:&r.boat};   // the old man's skin already sits in the boat, or stands on the island
+        const SeaPose* was[]={&r.boat0,&r.land,&r.land,&r.oar0[0],&r.oar0[1],r.man.on?&r.man0:&r.boat0};
         for(int i=0;i<SceneMeshes;i++){
             scene.m[i]=k->m[i];scene.m[i].on=k->m[i].node&&pose[i]->on;
             scene.m[i].o=pose[i]->o;scene.m[i].ax=pose[i]->ax;scene.m[i].ay=pose[i]->ay;scene.m[i].az=pose[i]->az;
             scene.m[i].o0=was[i]->o;scene.m[i].ax0=was[i]->ax;scene.m[i].ay0=was[i]->ay;scene.m[i].az0=was[i]->az;
         }
         if(!r.keeper)scene.m[Man].on=false;
-        if(scene.m[Man].on){scene.m[Man].index=k->body.index;scene.m[Man].was=bend(*k,r.keeper,r.reset);stages.mark("draw  old man");}
+        if(scene.m[Man].on){scene.m[Man].index=k->body.index;scene.m[Man].was=bend(*k,r.keeper,r.stands,r.reset);stages.mark("draw  old man");}
         scene.hull=sea.hull;scene.hull.on=r.boat.on&&sea.hull.sdf;       // whichever water carries it
         const float3 q=sea.hull.com;            // the solver keeps a wrapped copy, the picture needs the real place
         scene.hull.c=make_float3(r.boat.o.x+r.boat.ax.x*q.x+r.boat.ay.x*q.y+r.boat.az.x*q.z,r.boat.o.y+r.boat.ax.y*q.x+r.boat.ay.y*q.y+r.boat.az.y*q.z,
@@ -1959,6 +1966,11 @@ const uchar4* viewDraw(SeaView& v,const Sea& sea,const SeaFrame& r){
             const int count=int(drops[k]*share),pieces=k==0?24:k==1?3:1;
             if(count)rainAir<<<blocks(count*pieces),NT>>>(screen,veil,k,count,pieces);
             stages.mark(k==0?"draw  rain, close":k==1?"draw  rain, middle":"draw  rain, far");
+        }
+        if(r.models){
+            const int side[2]={84,110},each[2]={3,3};
+            for(int k=0;k<2;k++){const int n=side[k]*side[k]*each[k];if(v.tuned)rainLands<<<blocks(n),NT>>>(screen,veil,quick,k,side[k],each[k]);else rainLands<<<blocks(n),NT>>>(screen,veil,scene,k,side[k],each[k]);}
+            stages.mark("draw  rain, splashes");
         }
         check(cudaGetLastError(),"rain");
     }

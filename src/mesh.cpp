@@ -64,11 +64,12 @@ unsigned packNormal(float3 v){
     auto c=[](float a){return unsigned(int(std::lround(std::clamp(a,-1.f,1.f)*32767.f)))&65535u;};
     return c(x)|(c(y)<<16);
 }
-void bendCorner(const MeshSkin& v,const float* bones,float3& p,unsigned& n){
+void bendCorner(const MeshSkin& v,const float* bones,float second,float3& p,unsigned& n){
     float m[12]={};for(int k=0;k<4;k++)if(v.weight[k])for(int j=0;j<12;j++)m[j]+=bones[12*v.bone[k]+j]*v.weight[k]*(1.f/255.f);
-    float x=float(short(v.n&65535u))/32767.f,y=float(short(v.n>>16))/32767.f,z=1.f-std::fabs(x)-std::fabs(y);
+    const unsigned N=second>.5f?v.m:v.n;const float3 P=make_float3(v.p.x+(v.q.x-v.p.x)*second,v.p.y+(v.q.y-v.p.y)*second,v.p.z+(v.q.z-v.p.z)*second);
+    float x=float(short(N&65535u))/32767.f,y=float(short(N>>16))/32767.f,z=1.f-std::fabs(x)-std::fabs(y);
     if(z<0){float q=(1.f-std::fabs(y))*(x<0?-1.f:1.f);y=(1.f-std::fabs(x))*(y<0?-1.f:1.f);x=q;}
-    p=make_float3(m[0]*v.p.x+m[1]*v.p.y+m[2]*v.p.z+m[3],m[4]*v.p.x+m[5]*v.p.y+m[6]*v.p.z+m[7],m[8]*v.p.x+m[9]*v.p.y+m[10]*v.p.z+m[11]);
+    p=make_float3(m[0]*P.x+m[1]*P.y+m[2]*P.z+m[3],m[4]*P.x+m[5]*P.y+m[6]*P.z+m[7],m[8]*P.x+m[9]*P.y+m[10]*P.z+m[11]);
     n=packNormal(make_float3(m[0]*x+m[1]*z+m[2]*y,m[4]*x+m[5]*z+m[6]*y,m[8]*x+m[9]*z+m[10]*y));
 }
 void mips(MeshImage& m){
@@ -159,6 +160,9 @@ MeshModel meshLoad(const std::wstring& path,DecodeImage decode,int maxSize){
         const bool clear=q["extensions"].has("KHR_materials_transmission");
         a.glow=clear?(p["baseColorFactor"][3].num(1)<.9?-1.f:1.f):0.f;      // -1: window glass, left out. 1: the lens
         if(q.has("emissiveFactor"))a.glow=1.f;
+        auto is=[&](const char* s){return q["name"].s.find(s)!=std::string::npos;};
+        a.kind=is("Steps")?KindHewn:is("Rock")||is("Ledges")?KindRock:is("Ground")?KindLawn:is("Tower")||is("Walls")?KindPlaster:is("Roof")?KindSlate:is("Lantern")?KindLantern:is("Rowboat")?KindWood:is("OldMan")?KindMan:KindOther;
+        const bool high=a.kind==KindHewn;
         int c=source(p["baseColorTexture"]),o=source(p["metallicRoughnessTexture"]),n=source(q["normalTexture"]);
         if(c>=0){
             if(!sets.count(c)){
@@ -170,7 +174,7 @@ MeshModel meshLoad(const std::wstring& path,DecodeImage decode,int maxSize){
                 const size_t N=size_t(A.w)*A.w;im.paint.resize(N);im.relief.resize(N);
                 for(size_t i=0;i<N;i++){
                     im.paint[i]=make_uchar4(A.rgba[4*i],A.rgba[4*i+1],A.rgba[4*i+2],o>=0?B.rgba[4*i+1]:255);
-                    im.relief[i]=make_uchar4(n>=0?C.rgba[4*i]:128,n>=0?C.rgba[4*i+1]:128,o>=0?B.rgba[4*i+2]:0,255);
+                    im.relief[i]=make_uchar4(n>=0?C.rgba[4*i]:128,n>=0?C.rgba[4*i+1]:128,o>=0?B.rgba[4*i+2]:0,high&&o>=0?B.rgba[4*i]:255);
                 }
                 mips(im);sets[c]=int(m.images.size());m.images.push_back(std::move(im));
             }
@@ -178,7 +182,7 @@ MeshModel meshLoad(const std::wstring& path,DecodeImage decode,int maxSize){
         }
         m.mats.push_back(a);
     }
-    if(m.mats.empty())m.mats.push_back({{.6f,.6f,.6f},.8f,0,0,-1});
+    if(m.mats.empty())m.mats.push_back({{.6f,.6f,.6f},.8f,0,0,-1,KindOther});
     auto floats=[&](int acc,int comps,std::vector<float>& out){
         const Json& a=g["accessors"][size_t(acc)];size_t n=size_t(a["count"].num());
         const int kind=a["componentType"].idx(),w=kind==5126?4:kind==5123?2:kind==5121?1:0;const bool share=a["normalized"].num()!=0;
@@ -209,10 +213,12 @@ MeshModel meshLoad(const std::wstring& path,DecodeImage decode,int maxSize){
                 const int mat=std::max(0,p["material"].idx());
                 const unsigned first=unsigned(m.skin.size());
                 if(bends){
-                    std::vector<float> B,W;floats(p["attributes"]["JOINTS_0"].idx(),4,B);floats(p["attributes"]["WEIGHTS_0"].idx(),4,W);
+                    std::vector<float> B,W,P2,N2;floats(p["attributes"]["JOINTS_0"].idx(),4,B);floats(p["attributes"]["WEIGHTS_0"].idx(),4,W);
+                    if(p.has("targets")&&!p["targets"].a.empty()){const Json& t2=p["targets"][size_t(0)];floats(t2["POSITION"].idx(),3,P2);floats(t2["NORMAL"].idx(),3,N2);if(P2.size()!=P.size()||N2.size()!=P.size())throw std::runtime_error(name+" has a damaged second shape.");}
                     const size_t c=P.size()/3;if(N.size()!=P.size()||B.size()!=4*c||W.size()!=4*c)throw std::runtime_error(name+" has a damaged skin.");
                     for(size_t i=0;i<c;i++){
                         MeshSkin v;v.p=make_float3(P[3*i]*MeshScale,P[3*i+1]*MeshScale,P[3*i+2]*MeshScale);v.n=packNormal(make_float3(N[3*i],N[3*i+1],N[3*i+2]));
+                        v.q=v.p;v.m=v.n;if(!P2.empty()){v.q=make_float3((P[3*i]+P2[3*i])*MeshScale,(P[3*i+1]+P2[3*i+1])*MeshScale,(P[3*i+2]+P2[3*i+2])*MeshScale);v.m=packNormal(make_float3(N[3*i]+N2[3*i],N[3*i+1]+N2[3*i+1],N[3*i+2]+N2[3*i+2]));}
                         for(int k=0;k<4;k++){if(B[4*i+k]>=m.bones.size())throw std::runtime_error(name+" has a damaged skin.");v.bone[k]=(unsigned char)B[4*i+k];v.weight[k]=(unsigned char)std::lround(255*std::clamp(W[4*i+k],0.f,1.f));}
                         m.skin.push_back(v);
                     }
@@ -248,9 +254,9 @@ MeshModel meshLoad(const std::wstring& path,DecodeImage decode,int maxSize){
     for(auto& p:m.parts)if(!p.tris.empty())Builder(static_cast<MeshModel&>(p));
     return m;
 }
-void meshBend(MeshModel& m,const float* bones){
+void meshBend(MeshModel& m,const float* bones,float second){
     std::vector<float3> p(m.skin.size());std::vector<unsigned> n(m.skin.size());
-    for(size_t i=0;i<m.skin.size();i++)bendCorner(m.skin[i],bones,p[i],n[i]);
+    for(size_t i=0;i<m.skin.size();i++)bendCorner(m.skin[i],bones,second,p[i],n[i]);
     for(size_t t=0;t<m.tris.size();t++){
         const unsigned* q=&m.index[3*t];
         m.tris[t].a=p[q[0]];m.tris[t].e1=sub(p[q[1]],p[q[0]]);m.tris[t].e2=sub(p[q[2]],p[q[0]]);
